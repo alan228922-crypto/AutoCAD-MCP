@@ -1,0 +1,66 @@
+# 操作指南
+
+## 準備
+
+使用 Intel macOS、AutoCAD for Mac 2027、VS Code Codex Extension 及 Python 3.13。正式部署固定於 `/Users/user/Documents/AutoCAD_MCP`，與 Bridge 編入的白名單一致。
+
+Git 版本包含 Xcode 工程與原始碼。Bundle 和範例 CAD 由操作者在本機準備。若已有核准的本機 Bundle，可沿用。重建需使用 Xcode 16.3 及位於 `/Library/Developer/Autodesk/ObjectARX 2027` 的官方 SDK。在正式工作樹根目錄執行：
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  xcodebuild -project src/objectarx/WriteMVPBridge.xcodeproj \
+  -target WriteMVPBridge -configuration Release ARCHS=x86_64 \
+  SYMROOT="$PWD/build/products" OBJROOT="$PWD/build/objects" build
+```
+
+將 Release 產物放至 `build/WriteMVPBridge.bundle` 並核對簽章。自 Git 取得工作樹後，從核准的本機來源提供下列檔案並核對 SHA-256：
+
+| 本機路徑 | SHA-256 |
+|---|---|
+| `examples/Line_Template.dwg` | `0293599a757f2c9e24f58cc0f7a0263e5f246ccb6da7d4ad439aa62e17c5b93e` |
+| `examples/Baseline.dxf` | `d0ff990ded28f44cf0ebfdb27e3e7eb3f89deb5ff20c85cc9f2725a77439acd9` |
+
+DWG 範例提供空白 Model Space 和固定來源。DXF 用於離線快照及比較。準備執行環境：
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r config/requirements.txt
+.venv/bin/python -I -B config/prepare_runtime.py
+```
+
+準備程式以 0600 建立固定測試副本 `runtime/Approved_Line.dwg`，並保留任何已存在的副本。它同時準備 0700 的 Socket 目錄與私人診斷檔。執行期資料由版本控制排除。
+
+## 啟動與讀取
+
+1. 在 AutoCAD 開啟 `runtime/Approved_Line.dwg`，確認完整路徑。
+2. 透過 APPLOAD 載入 `build/WriteMVPBridge.bundle`。如有安全提示，以正常授權流程決定是否單次載入，然後關閉 APPLOAD 對話框。
+3. 在隔離 VS Code 工作區將 [設定範本](../config/codex-mcp.toml) 加入本工作區的 `.codex/config.toml`，由 Codex Extension 載入。範本預設只暴露兩個唯讀工具。
+4. 呼叫 `get_drawing_info(source=live)`，核對 `path`、`live=true`、`native_source=autocad_objectarx`。快照查詢可指定 `source=snapshot`。
+
+## 一次性寫入與保存
+
+1. 操作者先確認圖紙可寫、`INSUNITS=4`、Model Space 為空、完整路徑正確，並離線核對當前磁碟 SHA-256。使用已核准的獨立副本。
+2. 操作者用專屬的一次性核准建立 `runtime/write-approval.json`（0600、私人 regular file、單一硬連結，排他建立）。下列為**欄位格式**，SHA 與到期時間由操作者依本次核准填寫。
+
+   ```json
+   {
+     "operation": "draw_line",
+     "arguments": {
+       "target_dwg": "/Users/user/Documents/AutoCAD_MCP/runtime/Approved_Line.dwg",
+       "space": "Model",
+       "layer": "0",
+       "start_wcs": [0, 0, 0],
+       "end_wcs": [100, 0, 0]
+     },
+     "expires_at_unix": 0,
+     "dwg_sha256": "<已核准 DWG 的 SHA-256>"
+   }
+   ```
+
+3. 只在本次隔離設定的 `args` 加入 `--enable-write`，在 `enabled_tools` 加入 `draw_line`。使用與核准完全相同的參數呼叫一次，保存 Request ID 與 Handle。既有的 `write-approval.consumed` 或 `write-approval.native-attempt` 表示該 runtime 有歷史寫入，保留標記和證據。
+4. 在 QSAVE 前執行一次 `get_drawing_info(source=live)`，檢查唯一 LINE 與 `runtime/qsave-diagnostics.jsonl` 的交易、解鎖結果。只有回應、資源及圖元狀態均確認後才在 AutoCAD 保存。若有錯誤或結果不明，停止寫入並保留現有證據。
+5. 需要驗證時，在 AutoCAD 重開 DWG，讀取相同 Handle，再將圖紙匯出為獨立 AutoCAD 2018 ASCII DXF。離線驗證命令為 `.venv/bin/python -I -B src/mcp/verify_line.py /absolute/path/to/export.dxf HANDLE`。此命令保留嚴格比較。
+
+## 正常退出
+
+關閉測試圖紙並正常退出測試 AutoCAD。停用隔離設定及其 MCP 程序，確認該次 Socket 消失。保留有價值的執行期證據於專案外的獨立封存位置。

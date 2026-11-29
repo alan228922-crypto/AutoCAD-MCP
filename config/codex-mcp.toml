@@ -1,0 +1,6 @@
+[mcp_servers.autocad-mcp]
+command = "/Users/user/Documents/AutoCAD_MCP/.venv/bin/python"
+args = ["-I", "-B", "/Users/user/Documents/AutoCAD_MCP/src/mcp/socket_client.py", "--live"]
+startup_timeout_sec = 60
+tool_timeout_sec = 12
+enabled_tools = ["get_drawing_info", "list_entities"]
