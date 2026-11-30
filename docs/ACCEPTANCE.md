@@ -54,3 +54,11 @@
 2026-11-30，`P0_BASELINE_PASS`。Intel x86_64、Xcode 16.3（16E140）、ObjectARX for Mac 2027、Python 3.13.14，依賴版本符合 `config/requirements.txt`。本機 Bundle 架構、ad-hoc 簽章與上列 SHA-256 均吻合。DXF、DWG 模板與目前固定副本的 SHA-256 符合 [P0-A 取證](V2_PLAN.md#p0-a-取證)。
 
 `.venv/bin/python -B -m unittest discover -s tests -p test_v1_baseline.py -v`，17 PASS、0 FAIL、0 SKIP。live metadata 為 **MOCK／OFFLINE PASS**。現行 live list 回 `NATIVE_METHOD_UNAVAILABLE`，快照需顯式選取。Socket 回應限 4096 bytes，含 LF；另以匿名 socketpair 證實 Python 仍會送出 4097 bytes 的請求，送件上限留待 P1-A。P0-B 未進行新的 AutoCAD 實機驗收。
+
+## P1-A 離線與 Release Build
+
+2026-11-30，`P1_A_IMPLEMENTATION_PASS`。`.venv/bin/python -B -m unittest discover -s tests -v` 通過 33 項（v1 17、v2 16）。測試透過匿名 Socket 及不載入 AutoCAD 的 Objective-C++ wire 測試程式驗證 4095／4096／4097-byte 邊界、分段回應、簽章游標、UTF-8 分頁與 v1 相容。ObjectARX 圖元來源、事件及上下文仍屬實機待驗。
+
+Xcode 16.3、ObjectARX for Mac 2027、x86_64 Release Build 通過。輸出位於 `build/p1-a/products/Release/WriteMVPBridge.bundle`，ad-hoc 簽章通過 `codesign --verify --strict`，執行檔 SHA-256 `397f37412598b3422ced24812998769e9596945d46c1b46ef0a60a261aa98313`。正式路徑原 Bundle 的 SHA-256 與 P0-B 一致。
+
+P1-B 仍須核對 AutoCAD APPLOAD、Codex 全鏈、空白及非空白 DWG、實際變更事件、跨頁無漏無重、busy/modal 與主執行緒耗時。非空白 DWG 狀態為 `P1_B_FIXTURE_PENDING`。

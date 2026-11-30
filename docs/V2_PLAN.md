@@ -60,7 +60,7 @@
 
 ## Phase 1 啟動判定
 
-P0-B 離線基線已通過。正式入口和 SDK 宣告齊備，目前沒有阻止 P1-A 開發的技術問題。P1-A 仍須接通能力探測、原生 Model BTR 列舉及 Python 路由、送件 byte 上限、依完整 UTF-8 envelope 裝頁、Handle 游標與文件 revision。隨 P1 功能驗收更新 v1 live list 缺口測試，保留舊 Bridge 的相容拒絕及快照回歸。新路徑寫入待重驗是 P3 的 gate。
+P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4096-byte 上限、實際 UTF-8 封包裝頁及文件 revision。v1 缺口測試已更新為新版 Python 對舊 Bundle 的相容拒絕。離線與 Release Build 證據見 [P1-A 驗收](ACCEPTANCE.md#p1-a-離線與-release-build)。
 
 - SDK 2027 已核對 `dbsymtb.h` 的 Model BTR iterator、`getEntityId()` 和 `seek(AcDbObjectId)`，以及 `dbmain.h` 的 `getAcDbObjectId(id,false,handle,0)`。現有 `bridge.mm::readDrawing()` 已取得 Model BTR，並比較 `mdiActiveDocument()` 與 `curDocument()`。P1 可沿用同一主執行緒接縫，在每個 callback 重開 iterator 並按 Handle 續頁。
 - `acdocman.h` 提供 `isApplicationContext()`、`executeInApplicationContext()`、`isQuiescent()` 和文件建立、切換、銷毀事件。`dbmain.h` 提供 DB reactor 的安裝／移除、append、modify、erase、unappend、reappend、`goodbye`。可與既有 `SaveObserver` 一起維護文件世代及 revision。P1-B 須實測 timer context、busy/modal 行為、seek 成本及 edit、undo/redo、換圖、關閉重開的游標失效。

@@ -22,7 +22,7 @@ def approved_arguments():
 
 
 def native(tool, arguments):
-    if tool == "get_drawing_info":
+    if tool in {"get_drawing_info", "list_entities"}:
         return transport.native(tool, arguments)
     server.require(tool == "draw_line", "NATIVE_METHOD_UNAVAILABLE", "Only the fixed LINE is supported.")
     server.require(arguments.get("target_dwg") == str(TARGET), "TARGET_NOT_ALLOWED", "Wrong write target.")

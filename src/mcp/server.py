@@ -25,6 +25,7 @@ POINT = {"type": "array", "minItems": 3, "maxItems": 3,
          "items": {"type": "number", "minimum": -1e9, "maximum": 1e9}}
 SOURCE = {"enum": ["live", "snapshot"], "default": "live"}
 LAYOUT = {"type": "string", "minLength": 1, "maxLength": 128, "default": "Model"}
+LIVE_TYPES = ("LINE", "LWPOLYLINE", "CIRCLE", "ARC", "INSERT")
 
 
 def schema(properties, required=()):
@@ -36,7 +37,11 @@ SCHEMAS = {
     "get_drawing_info": schema({"source": SOURCE}),
     "list_entities": schema({"source": SOURCE, "layout": LAYOUT,
                              "offset": {"type": "integer", "minimum": 0, "maximum": 100000},
-                             "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                             "drawing_id": {"const": "legacy"},
+                             "types": {"type": "array", "minItems": 1, "maxItems": 5,
+                                       "uniqueItems": True, "items": {"enum": list(LIVE_TYPES)}},
+                             "cursor": {"type": "string", "minLength": 1, "maxLength": 256}}),
     "draw_line": schema({"target_dwg": {"type": "string"}, "space": {"const": "Model"},
                          "start_wcs": POINT, "end_wcs": POINT, "layer": {"const": "0"}},
                         ("target_dwg", "space", "start_wcs", "end_wcs", "layer")),
@@ -44,7 +49,7 @@ SCHEMAS = {
 
 DESCRIPTIONS = {
     "get_drawing_info": "Read the current allowlisted AutoCAD drawing, or explicitly select the fixed DXF snapshot.",
-    "list_entities": "List LINE, INSERT and VIEWPORT in an exact layout of the selected source.",
+    "list_entities": "Page through live Model Space summaries using next_cursor, or use layout and offset for the fixed DXF snapshot.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
@@ -162,8 +167,20 @@ def execute(tool, arguments, live, write):
     offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
     require(all(ord(char) >= 32 and ord(char) != 127 for char in layout), "INVALID_ARGUMENT", "Invalid layout name.")
     if arguments.get("source", "live") == "snapshot":
+        require(not arguments.keys() & {"drawing_id", "types", "cursor"}, "INVALID_ARGUMENT",
+                "Drawing ID, type filters and cursors apply only to live Model Space.")
         return snapshot(tool, layout, offset, limit)
     require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
+    if tool == "list_entities":
+        require(layout == "Model", "UNSUPPORTED_LAYOUT", "Live enumeration supports only Model Space.")
+        require(offset == 0 and not {"offset", "cursor"} <= arguments.keys(), "INVALID_ARGUMENT",
+                "Use offset 0 for the first live page or use a cursor with no offset.")
+        fields = {"drawing_id": arguments.get("drawing_id", "legacy"), "limit": limit}
+        if "types" in arguments:
+            fields["types"] = sorted(arguments["types"])
+        if "cursor" in arguments:
+            fields["cursor"] = arguments["cursor"]
+        return native(tool, fields)
     return native(tool, {"layout": layout, "offset": offset, "limit": limit})
 
 

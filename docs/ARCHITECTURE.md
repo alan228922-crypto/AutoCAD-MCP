@@ -10,11 +10,11 @@ flowchart LR
 - `src/mcp/server.py` 定義 MCP 工具 Schema、固定 DXF 快照、核准檔驗證和消耗標記。快照及幾何驗證重用同目錄的 `readonly_dxf`。
 - `src/mcp/socket_client.py` 提供正式入口和寫入前核對。`socket_transport.py` 處理 Socket 連線、Request ID 配對及原生讀取回應驗證。
 - `src/objectarx` 保留 Xcode 專案、Autodesk SDK 設定與原生 Bridge。它在 AutoCAD 主執行緒核對實際 MDI 文件路徑，鎖定文件，在交易內新增 LINE，再記錄提交與解鎖狀態。
-- `get_drawing_info` 支援原生即時或明示的固定 DXF 快照。`list_entities` 僅支援快照，列舉 LINE、INSERT 與 VIEWPORT。`draw_line` 要求啟動時明確啟用寫入並持有有效的單次核准。
+- `get_drawing_info` 支援原生即時或明示的固定 DXF 快照。`list_entities` 在 v1 Bundle 上支援固定快照的 LINE、INSERT 與 VIEWPORT。P1-A 的 v2 Bundle 加入原生 Model Space 摘要。`draw_line` 要求啟動時明確啟用寫入並持有有效的單次核准。
 
 正式部署固定目標是 `/Users/user/Documents/AutoCAD_MCP/runtime/Approved_Line.dwg`。Python 與原生端均驗證完整路徑。寫入前核對私人 runtime（0700）、獨立 DWG 和核准檔（0600）、SHA-256、期限、操作與幾何。Python 在派送前建立排他的消耗標記，原生端另建立排他的執行標記。
 
-Socket 位於 `/private/tmp/autocad-mcp-<uid>/native.sock`，父目錄 0700、端點 0600，僅接受同 UID。每個請求與回應限 4 KiB。正常退出移除原生端建立的 Socket。Bridge 限制方法為 `get_drawing_info`、`draw_line`，Python 提供的快照列舉不經原生端。
+Socket 位於 `/private/tmp/autocad-mcp-<uid>/native.sock`，父目錄 0700、端點 0600，僅接受同 UID。每個請求與回應限 4 KiB。正常退出移除原生端建立的 Socket。原生方法採白名單，Python 提供的快照列舉不經原生端。
 
 ## v2.0 工程契約
 
@@ -24,8 +24,8 @@ v2 的排除範圍包含任意路徑與自動切圖、原圖修改、遠端或�
 
 ### 版本與傳輸
 
-- 保留現有單連線單請求、UTF-8 JSON 加 LF、`{id,method,params}` 與 `{id,success,data}`。ID 是 32 位小寫 hex，每次交換獨立。新原生方法名稱為 `v2.<tool>`，另設 `v2.capabilities` 回傳 `protocol:2`、`max_frame_bytes:4096` 和啟用的方法清單 `methods`（含前綴的字串陣列）。Python 在第一次使用 v2 和端點重新連線失敗後探測。舊 Bridge 的 `METHOD_NOT_ALLOWED` 僅容許繼續相容的 v1 呼叫。v2 請求缺能力時回 `NATIVE_METHOD_UNAVAILABLE`。
-- `wire.h::kMaxFrame=4096` 同時限制請求與回應，含最後 LF。Python `exchange` 現在只限制收件，P1 補上序列化後的送件 byte 檢查。以完整 envelope 的實際 UTF-8 bytes 裝頁，JSON 跳脫、中文字、多位元數字、ID 和游標均計入。單項放不下回 `ITEM_TOO_LARGE`，請求超限回 `FRAME_TOO_LARGE`，原生可辨認 ID 時回同 ID 的精簡錯誤。回應不得截斷。拒絕無效 UTF-8、非有限數值、額外欄位及可辨識的多幀輸入。
+- 保留現有單連線單請求、UTF-8 JSON 加 LF、`{id,method,params}` 與 `{id,success,data}`。ID 是 32 位小寫 hex，每次交換獨立。P1-A 新增 `v2.capabilities`（空 params）及 `v2.list_entities`。能力回應為 `protocol:2`、`max_frame_bytes:4096` 和 v2 方法清單 `methods`。Python 每次 live list 前探測對端，舊 Bridge 的 `METHOD_NOT_ALLOWED` 或缺少支援版本／方法回 `NATIVE_METHOD_UNAVAILABLE`。
+- `wire.h::kMaxFrame=4096` 同時限制請求與回應，含最後 LF。Python 在送件前量測 UTF-8 bytes，送完後關閉寫端。原生 v2 請求在 LF 後等到 EOF 才派送，舊 v1 客戶端仍可在 LF 後直接等回應。可辨識的多幀原生請求、額外的回應資料、無效 UTF-8 及不完整資料皆拒絕。原生 listener 最多接收 4097 bytes，保留分段讀取和送出進度。以完整 envelope 的實際 UTF-8 bytes 裝頁，JSON 跳脫、中文字、ID 和游標均計入。單項放不下回 `ITEM_TOO_LARGE`，請求超限回 `FRAME_TOO_LARGE`，原生可辨認 ID 時回同 ID 的精簡錯誤。
 - 現有 endpoint 檢查、0700／0600、同 UID peer 檢查、`SO_NOSIGPIPE` 和依 inode 清除端點繼續適用。Python 檢查連線後的 peer UID。此邊界以本機操作者帳號與其核准資料可信為前提，同 UID 仍能直接接觸其檔案。
 - 既有 listener 每 50 ms 主 run loop tick，原生連線期限 2 s，Python Socket 5 s，Codex 設定 12 s。P1 對單次 live list 限 256 個迭代項及目標 25 ms 掃描／序列化工作預算，任一先到即結頁。單次 SDK 呼叫可能超過預算，P1 記錄實測時間。大型圖紙以主動分頁完成。v1 圖紙資訊原本完整計數，v2 metadata 不為回傳總數而全圖掃描。
 - MCP live 成功統一外加 `source:"autocad_live"`、`native_source:"autocad_objectarx"`、`live:true`、`request_id`。live 故障回明確錯誤，快照只由 `source:"snapshot"` 明示選取。新原生 `params` 依下列 MCP 欄位傳送，移除 Python 處理的 `source`、`layout`、`offset`，補上正規化預設。無分頁的寫入以外層 Request ID 與已核准預覽識別。MCP 錯誤為 `is_error:true` 與 `{code,message}`，寫入有派送時附 `request_id`。v2 原生失敗 `data.error` 以穩定代碼透傳，詳細 SDK 狀態留診斷。Python 與原生各自驗證方法、欄位、型別及範圍，Python 另驗證回應與請求、目標、Handle 和操作相符。
@@ -37,7 +37,7 @@ MCP 名稱與欄位如下。物件欄位採封閉 schema。所有圖元操作限
 | 工具 | 輸入 | 核心回傳 |
 |---|---|---|
 | `get_drawing_info` | `source?`, `drawing_id?` | 顯式指定 `drawing_id` 時使用 v2 live，增加 `drawing_id,document_token,revision,model_owner_handle,active_layout`，以及既有 `name,path,layout,insunits,writable,dbmod`。相容路徑保留舊 `model_space.entity_count/single_line`。v2 即時計數由列舉累積 |
-| `list_entities` | live `source?,layout?,drawing_id?,types?,limit?,cursor?` | `drawing_id,document_token,revision,space,entities,next_cursor`，列項 `{handle,owner_handle,type,layer}`。省略 `types` 時包含全部頂層存活圖元，未知類型仍有識別資訊。提供 `types` 時為五種支援類型的非空、去重集合。快照保留舊 `layout,offset,limit,total`，live 的 `offset:0` 相容首頁，其他 offset 回 `INVALID_ARGUMENT` |
+| `list_entities` | live `source?,layout?,drawing_id?,types?,limit?,cursor?` | `drawing_id,path,document_token,revision,space,model_owner_handle,entities,next_cursor`，列項 `{handle,owner_handle,type,layer}`。省略 `types` 時包含全部頂層存活圖元，無有效 DXF 名稱時以 `UNKNOWN` 摘要呈現。提供 `types` 時為五種支援類型的非空、去重集合。快照保留舊 `layout,offset,limit,total`。live 的 `offset:0` 相容首頁，offset 與 cursor 同傳回 `INVALID_ARGUMENT`，非 Model layout 回 `UNSUPPORTED_LAYOUT` |
 | `get_entity` | `drawing_id,handle,vertex_limit?,cursor?` | `drawing_id,document_token,revision,space,entity`。entity 包含摘要欄位及下列 geometry。未知類型回摘要、`geometry:null`、`geometry_error:"UNSUPPORTED_ENTITY_TYPE"`。僅 LWPOLYLINE 接受頂點分頁欄位 |
 | `list_layers` | `drawing_id,limit?,cursor?` | `drawing_id,document_token,revision,layers,next_cursor`。列項 `{handle,name,is_off,is_frozen,is_locked,is_dependent,usable_for_write}`，可寫判定要求四種限制旗標皆 false |
 | `list_approved_drawings` | `limit?,cursor?` | `drawings:[{drawing_id,name,writes_allowed}],next_cursor`。目錄版本變更使游標失效 |
@@ -47,6 +47,7 @@ MCP 名稱與欄位如下。物件欄位採封閉 schema。所有圖元操作限
 - Model Space 採 BTR iterator 原生順序。游標綁定 Bridge 實例、`drawing_id`、文件世代、revision、查詢方法與正規化篩選，記錄最後已掃描的 Handle。續頁在本次 callback 重開 BTR，解析最後 Handle，`seek(id)` 後從下一項開始。類型篩選不變更游標順序。圖層依 Handle 數值遞增，在 P2 對當前 revision 建立有界的純資料清單，最多 4096 層。超出回 `LAYER_LIMIT_EXCEEDED`。核准副本依 ID ASCII 排序。折線以頂點索引續頁，綁定同一圖元 Handle。游標為 Bridge 簽章的不透明字串，10 分鐘有效，查詢條件不符回 `INVALID_CURSOR`，revision、文件、Bridge 實例變更或逾期回 `CURSOR_STALE`。快照 offset 沿用既有方式。
 - Handle 接受 1–16 位非零 hex，輸出大寫且無前導零。原生使用 `db->getAcDbObjectId(id,false,handle,0)`，排除無效／已擦除／跨 DB 物件，開啟後檢查 `ownerId()==modelId`。找不到或擦除回 `ENTITY_NOT_FOUND`，其他空間或區塊回 `ENTITY_OUTSIDE_MODEL`。Handle 只在特定 DWG 內有意義。AutoCAD ObjectId、指標與資料庫物件引用留在原生端。
 - Bridge 用隨機 `document_token` 表示一次 active 文件世代，用單調 `revision` 表示該世代的變化。以文件／資料庫及既有儲存 reactor 觀測 append、modify、erase、undo/redo、切換、關閉、開啟及保存。保存與文件上下文失效時旋轉 token。對觀測無法證明安全的狀態保守失效。P1 實測迭代 seek、reactor 失效訊號與高圖元數耗時，P2 實測切圖、重開及同 Handle 跨副本。各 callback 結束釋放 iterator 與已開物件，revision 變更時禁止發佈該頁。
+- P1-A 將方法、`legacy` 及 Model 固定在游標用途，HMAC-SHA256 綁定 Bridge 實例、文件世代、Model Owner、revision、types 與最後已掃描的 Handle。原生使用單調時鐘判定 10 分鐘效期。Legacy 目標首次成功核對時記住磁碟檔身份，之後發現替換則拒絕，並以文件事件及成功保存事件管理身份。P1-A 採直接檢查 main thread、application context、active/current、quiescent 及 AppKit modal window。首次綁定前的同路徑檔案替換仍須由操作者保管核准副本，P2 的副本開啟綁定另有較嚴格契約。
 
 ### 座標與幾何
 

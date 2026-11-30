@@ -71,7 +71,7 @@ class V1McpBaseline(unittest.TestCase):
     def test_three_closed_tool_schemas(self):
         fields = {
             "get_drawing_info": {"source"},
-            "list_entities": {"source", "layout", "offset", "limit"},
+            "list_entities": {"source", "layout", "offset", "limit", "drawing_id", "types", "cursor"},
             "draw_line": {"target_dwg", "space", "start_wcs", "end_wcs", "layer"},
         }
         self.assertEqual(set(server.SCHEMAS), set(fields))
@@ -171,10 +171,15 @@ class V1McpBaseline(unittest.TestCase):
         self.assertEqual(info["path"], TARGET)
         self.assertEqual(info["model_space"]["entity_count"], 3)
 
-    def test_v1_live_list_is_unavailable_without_snapshot_fallback(self):
+    def test_old_native_bundle_refuses_live_list_without_snapshot_fallback(self):
+        def old_bridge(request):
+            self.assertEqual(request["method"], "v2.capabilities")
+            return {"id": request["id"], "success": False, "data": {"error": "METHOD_NOT_ALLOWED"}}
+
+        self.native_io.side_effect = old_bridge
         with patch.object(server, "snapshot", side_effect=AssertionError("Unexpected snapshot fallback")):
             self.assert_refused("NATIVE_METHOD_UNAVAILABLE", "list_entities", {"source": "live"})
-        self.native_io.assert_not_called()
+        self.native_io.assert_called_once()
 
     def test_read_only_launch_rejects_draw_line_before_dispatch(self):
         self.assert_refused("WRITE_DISABLED", "draw_line", LINE_ARGUMENTS)

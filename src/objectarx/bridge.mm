@@ -1,6 +1,7 @@
 // Socket lifecycle and Model Space read adapted from chronista-club/autocad-mcp.
 // See LICENSE-upstream. The sole write path is the fixed, independently authorized LINE.
 #include "wire.h"
+#import <AppKit/AppKit.h>
 #include <windef.h>
 #include <acdocman.h>
 #include <aced.h>
@@ -14,12 +15,16 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <rxregsvc.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <codecvt>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <locale>
+#include <limits.h>
 #include <memory>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -48,6 +53,237 @@ struct CloseAcadObject {
 
 NSString* handleFor(const AcDbObjectId& id);
 NSArray* point(const AcGePoint3d& p);
+
+bool readTargetIdentity(struct stat& file) {
+    NSString* runtime = [[NSString stringWithUTF8String:kTarget] stringByDeletingLastPathComponent];
+    struct stat directory{};
+    char canonical[PATH_MAX];
+    return lstat(runtime.fileSystemRepresentation, &directory) == 0 && S_ISDIR(directory.st_mode) &&
+        directory.st_uid == getuid() && (directory.st_mode & 07777) == 0700 &&
+        realpath(kTarget, canonical) && std::strcmp(kTarget, canonical) == 0 &&
+        lstat(kTarget, &file) == 0 && S_ISREG(file.st_mode) && file.st_uid == getuid() &&
+        file.st_nlink == 1 && (file.st_mode & 07777) == 0600;
+}
+
+bool sameTarget(const struct stat& a, const struct stat& b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+        a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec &&
+        a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec;
+}
+
+// Only the watched document/database identities persist. Iterators, IDs and opened objects stay in each page.
+class LiveDrawingState final : public AcApDocManagerReactor, public AcDbDatabaseReactor {
+public:
+    void start(AcApDocManager* manager) {
+        manager_ = manager;
+        if (manager_) manager_->addReactor(this);
+    }
+
+    bool stop() {
+        if (!NSThread.isMainThread || !detach()) return false;
+        if (manager_) manager_->removeReactor(this);
+        manager_ = nullptr;
+        return true;
+    }
+
+    NSString* bind(AcApDocument* document, AcDbDatabase* db, const struct stat& file) {
+        if (!manager_ || unexpectedThread_ || saving_) return @"DRAWING_BUSY";
+        if (db != database_ || document != document_) {
+            if (!detach() || db->addReactor(this) != Acad::eOk) return @"DRAWING_STATE_UNAVAILABLE";
+            database_ = db;
+            document_ = document;
+        }
+        if (hasIdentity_ && !sameTarget(file_, file)) {
+            identityLost_ = true;
+            rotate();
+        }
+        if (identityLost_) return @"UNSAFE_DRAWING_FILE";
+        file_ = file;
+        hasIdentity_ = true;
+        if (!token_) token_ = newLiveToken();
+        return nil;
+    }
+
+    bool unchanged(const LiveScope& scope) const {
+        return !unexpectedThread_ && !saving_ && [token_ isEqual:scope.document] && revision_ == scope.revision;
+    }
+
+    NSString* token() const { return token_; }
+    uint64_t revision() const { return revision_; }
+
+    void save(AcDbDatabase* db, bool inProgress, bool completed) {
+        if (!onMainThread() || db != database_) return;
+        saving_ = inProgress;
+        if (completed && !identityLost_) hasIdentity_ = false;
+        rotate();
+    }
+
+    void documentBecameCurrent(AcApDocument*) override { invalidate(); }
+    void documentToBeActivated(AcApDocument*) override { invalidate(); }
+    void documentToBeDeactivated(AcApDocument*) override { invalidate(); }
+    void documentCreated(AcApDocument*) override { invalidate(); }
+    void documentTitleUpdated(AcApDocument*) override { invalidate(); }
+    void documentToBeDestroyed(AcApDocument* doc) override {
+        if (!onMainThread()) return;
+        if (doc == document_) detach();
+        rotate();
+    }
+
+    void objectAppended(const AcDbDatabase*, const AcDbObject*) override { changed(); }
+    void objectUnAppended(const AcDbDatabase*, const AcDbObject*) override { changed(); }
+    void objectReAppended(const AcDbDatabase*, const AcDbObject*) override { changed(); }
+    void objectOpenedForModify(const AcDbDatabase*, const AcDbObject*) override { changed(); }
+    void objectModified(const AcDbDatabase*, const AcDbObject*) override { changed(); }
+    void objectErased(const AcDbDatabase*, const AcDbObject*, bool) override { changed(); }
+    void proxyResurrectionCompleted(const AcDbDatabase*, const ACHAR*, AcDbObjectIdArray&) override { changed(); }
+    void goodbye(const AcDbDatabase* db) override {
+        if (!NSThread.isMainThread) {
+            retiredOffThread_ = db;
+            unexpectedThread_ = true;
+        } else if (db == database_) {
+            clearBinding();
+        }
+    }
+
+private:
+    bool onMainThread() {
+        if (NSThread.isMainThread) return true;
+        unexpectedThread_ = true;
+        return false;
+    }
+
+    void changed() {
+        if (onMainThread()) ++revision_;
+    }
+
+    void invalidate() {
+        if (onMainThread()) rotate();
+    }
+
+    void rotate() {
+        token_ = nil;
+        revision_ = 0;
+    }
+
+    void clearBinding() {
+        database_ = nullptr;
+        document_ = nullptr;
+        saving_ = false;
+        hasIdentity_ = false;
+        identityLost_ = false;
+        rotate();
+    }
+
+    bool detach() {
+        if (database_ && database_ != retiredOffThread_.load()) {
+            const auto status = database_->removeReactor(this);
+            if (status != Acad::eOk && status != Acad::eKeyNotFound) {
+                unexpectedThread_ = true;  // Disable new reads if reactor ownership is uncertain.
+                return false;
+            }
+        }
+        clearBinding();
+        return true;
+    }
+
+    AcApDocManager* manager_ = nullptr;
+    AcApDocument* document_ = nullptr;
+    AcDbDatabase* database_ = nullptr;
+    struct stat file_{};
+    bool hasIdentity_ = false;
+    bool identityLost_ = false;
+    bool saving_ = false;
+    std::atomic<const AcDbDatabase*> retiredOffThread_{nullptr};
+    std::atomic<bool> unexpectedThread_{false};
+    NSString* token_ = nil;
+    uint64_t revision_ = 0;
+};
+
+LiveDrawingState liveDrawing;
+std::unique_ptr<LiveCursor> liveCursor;
+
+NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
+    const auto started = Clock::now();
+    if (!NSThread.isMainThread) return @{@"error": @"MAIN_THREAD_REQUIRED"};
+    auto* manager = acDocManager;
+    auto* document = manager ? manager->mdiActiveDocument() : nullptr;
+    if (!document) return @{@"error": fields[@"cursor"] ? @"CURSOR_STALE" : @"NO_ACTIVE_DRAWING"};
+    if (manager->curDocument() != document || !manager->isApplicationContext() ||
+        !document->isQuiescent() || NSApp.modalWindow) return @{@"error": @"DRAWING_BUSY"};
+
+    NSString* target = [NSString stringWithUTF8String:kTarget];
+    auto* db = document->database();
+    if (!db) return @{@"error": @"DRAWING_STATE_UNAVAILABLE"};
+    const ACHAR* databasePath = nullptr;
+    if (![fromAcad(document->fileName()) isEqual:target] ||
+        db->getFilename(databasePath) != Acad::eOk || ![fromAcad(databasePath) isEqual:target]) {
+        return @{@"error": fields[@"cursor"] ? @"CURSOR_STALE" : @"ACTIVE_DRAWING_MISMATCH"};
+    }
+    struct stat identity{};
+    if (!readTargetIdentity(identity)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+    if (NSString* error = liveDrawing.bind(document, db, identity)) return @{@"error": error};
+
+    AcDbBlockTable* rawTable = nullptr;
+    if (db->getBlockTable(rawTable, AcDb::kForRead) != Acad::eOk || !rawTable) {
+        return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    }
+    std::unique_ptr<AcDbBlockTable, CloseAcadObject<AcDbBlockTable>> table(rawTable);
+    AcDbBlockTableRecord* rawModel = nullptr;
+    if (table->getAt(ACDB_MODEL_SPACE, rawModel, AcDb::kForRead) != Acad::eOk || !rawModel) {
+        return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    }
+    std::unique_ptr<AcDbBlockTableRecord, CloseAcadObject<AcDbBlockTableRecord>> model(rawModel);
+    const AcDbObjectId modelId = model->objectId();
+    NSString* owner = handleFor(modelId).uppercaseString;
+    if (!validHandle(owner) || !liveCursor) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    const LiveScope scope{liveDrawing.token(), liveDrawing.revision(), owner, liveFilter(fields[@"types"])};
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        started.time_since_epoch()).count());
+
+    AcDbBlockTableRecordIterator* rawIterator = nullptr;
+    if (model->newIterator(rawIterator) != Acad::eOk || !rawIterator) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    std::unique_ptr<AcDbBlockTableRecordIterator> iterator(rawIterator);
+    if (id token = fields[@"cursor"]) {
+        NSString* position = nil;
+        if (NSString* error = liveCursor->resume(token, scope, now, &position)) return @{@"error": error};
+        AcDbObjectId id;
+        const AcDbHandle handle(static_cast<Adesk::UInt64>(std::strtoull(position.UTF8String, nullptr, 16)));
+        if (db->getAcDbObjectId(id, false, handle, 0) != Acad::eOk ||
+            id.isNull() || !id.isValid() || id.isErased() || id.isEffectivelyErased() || id.database() != db ||
+            iterator->seek(id) != Acad::eOk || iterator->done()) return @{@"error": @"CURSOR_STALE"};
+        AcDbObjectId found;
+        if (iterator->getEntityId(found) != Acad::eOk || found != id) return @{@"error": @"CURSOR_STALE"};
+        iterator->step();
+    }
+
+    auto read = [&]() -> NSDictionary* {
+        AcDbEntity* rawEntity = nullptr;
+        if (iterator->getEntity(rawEntity, AcDb::kForRead) != Acad::eOk || !rawEntity) return nil;
+        std::unique_ptr<AcDbEntity, CloseAcadObject<AcDbEntity>> entity(rawEntity);
+        const auto id = entity->objectId();
+        if (entity->ownerId() != modelId || id.database() != db) return nil;
+        NSString* handle = handleFor(id).uppercaseString;
+        auto* entityClass = entity->isA();
+        NSString* type = entityClass ? fromAcad(db->classDxfName(entityClass)) : nil;
+        if (!validEntityType(type) && entityClass) type = fromAcad(entityClass->dxfName());
+        if (!validEntityType(type)) type = @"UNKNOWN";
+        AcString layerName;
+        if (entity->layer(layerName) != Acad::eOk) return nil;
+        NSString* layer = fromAcad(layerName.kACharPtr());
+        if (!validHandle(handle) || !validLayerName(layer)) return nil;
+        return @{@"handle":handle, @"owner_handle":owner, @"type":type, @"layer":layer};
+    };
+    NSDictionary* result = livePage(identifier, scope, *liveCursor, now, [fields[@"limit"] unsignedIntegerValue],
+        started + std::chrono::milliseconds(25), [&] { return iterator->done(); }, read, [&] { iterator->step(); });
+    iterator.reset();
+    model.reset();
+    table.reset();
+    struct stat after{};
+    if (!liveDrawing.unchanged(scope) || manager->mdiActiveDocument() != document ||
+        manager->curDocument() != document) return @{@"error": @"CURSOR_STALE"};
+    if (!readTargetIdentity(after) || !sameTarget(identity, after)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+    return result;
+}
 
 NSDictionary* readDrawing() {
     auto* manager = acDocManager;
@@ -437,15 +673,21 @@ private:
         }
         if (output_.empty()) {
             char chunk[1024];
-            const auto size = recv(client_, chunk, sizeof(chunk), 0);
+            const auto size = recv(client_, chunk, std::min(sizeof(chunk), kMaxFrame + 1 - input_.size()), 0);
             if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-            if (size <= 0) {
+            if (size < 0 || (size == 0 && input_.empty())) {
                 closeClient();
                 return;
             }
             input_.append(chunk, static_cast<size_t>(size));
-            if (input_.find('\n') == std::string::npos && input_.size() <= kMaxFrame) return;
-            output_ = reply(input_, readDrawing, drawLine);
+            if (!requestReady(input_, size == 0)) return;
+            const auto lf = input_.find('\n');
+            // Detect trailing bytes already queued even when the newline lands on a recv boundary.
+            if (lf != std::string::npos && lf + 1 == input_.size() && input_.size() <= kMaxFrame) {
+                char trailing;
+                if (recv(client_, &trailing, 1, MSG_PEEK) > 0) input_.push_back(trailing);
+            }
+            output_ = reply(input_, readDrawing, drawLine, listDrawing);
             if (output_.empty() || output_.size() > kMaxFrame) {
                 closeClient();
                 return;
@@ -475,9 +717,18 @@ private:
 
 class SaveObserver final : public AcEditorReactor {
 public:
-    void beginSave(AcDbDatabase* db, const ACHAR*) override { note(db, @"beginSave"); }
-    void abortSave(AcDbDatabase* db) override { note(db, @"abortSave"); }
-    void saveComplete(AcDbDatabase* db, const ACHAR*) override { note(db, @"saveComplete"); }
+    void beginSave(AcDbDatabase* db, const ACHAR*) override {
+        liveDrawing.save(db, true, false);
+        note(db, @"beginSave");
+    }
+    void abortSave(AcDbDatabase* db) override {
+        liveDrawing.save(db, false, false);
+        note(db, @"abortSave");
+    }
+    void saveComplete(AcDbDatabase* db, const ACHAR*) override {
+        liveDrawing.save(db, false, true);
+        note(db, @"saveComplete");
+    }
 
 private:
     void note(AcDbDatabase* db, NSString* event) const {
@@ -504,15 +755,23 @@ AcRx::AppRetCode acrxEntryPoint(AcRx::AppMsgCode message, void* application) {
         }
         observedEditor = acedEditor;
         if (observedEditor) observedEditor->addReactor(&saveObserver);
+        liveDrawing.start(acDocManager);
+        liveCursor = std::make_unique<LiveCursor>();
         recordDiagnostic(@{@"event": @"bridge_loaded", @"save_reactor_registered": @(observedEditor != nullptr),
                            @"timestamp": @(NSDate.date.timeIntervalSince1970)});
         acrxDynamicLinker->unlockApplication(application);
         acrxDynamicLinker->registerAppMDIAware(application);
         acutPrintf(L"\nWriteMVPBridge: private fixed-operation socket ready.");
     } else if (message == AcRx::kUnloadAppMsg) {
+        if (!liveDrawing.stop()) {
+            acrxDynamicLinker->lockApplication(application);
+            acutPrintf(L"\nWriteMVPBridge: unable to detach the database reactor.");
+            return AcRx::kRetError;
+        }
+        listener.stop();
+        liveCursor.reset();
         if (observedEditor) observedEditor->removeReactor(&saveObserver);
         observedEditor = nullptr;
-        listener.stop();
     }
     return AcRx::kRetOK;
 }
