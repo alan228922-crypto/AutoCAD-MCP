@@ -1,5 +1,7 @@
 # AutoCAD MCP
 
+目前版本為 **Experimental MVP**。
+
 原生橋接讓 VS Code Codex Extension 讀取 AutoCAD for Mac 2027 的核准圖紙，並以一次性核准新增一條固定幾何的 LINE。
 
 - **歷史功能驗收** `PASS_WITH_DOCUMENTED_VIEW_STATE_EXCEPTION`。一次原生寫入、QSAVE 與重開均已實機確認。

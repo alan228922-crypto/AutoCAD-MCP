@@ -43,8 +43,6 @@
 | 歷史實機 Bundle | `f4c0870c179a3bc006afcf1f69c6a0731d47f5bffa2609a0ff7d677b397c8e73` | 原生讀取、寫入、QSAVE 及重開實機通過 |
 | `build/WriteMVPBridge.bundle` | `0f952776a1d44a4fb7f01f83f0621fed007af03655eb8cfc33ddda043039d00f` | Xcode 16.3／SDK 2027 Release 編譯、簽章、架構與路徑已核對。AutoCAD 載入及 Codex Extension 實機連線待核對 |
 
-上一次 QSAVE 失敗的根因仍未確認。成功證據涵蓋一次端對端寫入，長期穩定性尚未驗證。歷史實機 Bundle、原始 JSON、驗證 FAIL 與各階段資料均存放在既有 Audit。歷史 MVP 結案紀錄（`mvp-final-closeout-20261129.md`） · 歷史 Bundle 紀錄（`bundle.json`）
+上一次 QSAVE 失敗的根因仍未確認。成功證據涵蓋一次端對端寫入，長期穩定性尚未驗證。歷史 MVP 結案紀錄（`mvp-final-closeout-20261129.md`） · 歷史 Bundle 紀錄（`bundle.json`）
 
 正式部署狀態為 `CLEAN_WITH_DEPLOYMENT_CHECK_PENDING`。工作樹整理保留原始檔案，部署核對限於離線。
-
-本機歷史索引從 ~/Documents/AutoCAD_MCP_Audit 下的原工作樹開始。Experimental 證據位於 phase5/mcp_integration_mvp/objectarx/write-mvp/diagnostic-20261129/acceptance。已保存 DWG 位於 phase5/mcp_integration_mvp/runtime/qsave-diagnostic-20261129，基準 DXF 位於 phase4/candidates/exports。
