@@ -60,7 +60,11 @@
 
 ## Phase 1 啟動判定
 
-P0-A 未發現阻止 P1-A 開發的缺件。正式入口、已安裝的 SDK 及可用 BTR iterator 宣告都已確認。P1 仍依賴 P0-B 的離線基線。P1-B 實機驗收的必要資料是新路徑上的核准非空獨立副本，目前兩個本機已核對輸入支援空白基線。P1-B 同時須證明 timer／application context 與 cursor 失效、UI 負擔達標。新路徑寫入待重驗是 P3 的 gate。
+P0-B 離線基線已通過。正式入口和 SDK 宣告齊備，目前沒有阻止 P1-A 開發的技術問題。P1-A 仍須接通能力探測、原生 Model BTR 列舉及 Python 路由、送件 byte 上限、依完整 UTF-8 envelope 裝頁、Handle 游標與文件 revision。隨 P1 功能驗收更新 v1 live list 缺口測試，保留舊 Bridge 的相容拒絕及快照回歸。新路徑寫入待重驗是 P3 的 gate。
+
+- SDK 2027 已核對 `dbsymtb.h` 的 Model BTR iterator、`getEntityId()` 和 `seek(AcDbObjectId)`，以及 `dbmain.h` 的 `getAcDbObjectId(id,false,handle,0)`。現有 `bridge.mm::readDrawing()` 已取得 Model BTR，並比較 `mdiActiveDocument()` 與 `curDocument()`。P1 可沿用同一主執行緒接縫，在每個 callback 重開 iterator 並按 Handle 續頁。
+- `acdocman.h` 提供 `isApplicationContext()`、`executeInApplicationContext()`、`isQuiescent()` 和文件建立、切換、銷毀事件。`dbmain.h` 提供 DB reactor 的安裝／移除、append、modify、erase、unappend、reappend、`goodbye`。可與既有 `SaveObserver` 一起維護文件世代及 revision。P1-B 須實測 timer context、busy/modal 行為、seek 成本及 edit、undo/redo、換圖、關閉重開的游標失效。
+- **`P1_B_FIXTURE_PENDING`**。請操作者提供已核准的本機 AC1032 DWG 來源，記錄原始檔 SHA-256，另以獨立、同 UID、0600、單一硬連結的可寫副本進行驗收。Model Space 至少 41 個頂層圖元，以預設 `limit=20` 得到至少三頁。包含 LINE、LWPOLYLINE、CIRCLE、ARC、INSERT、至少一種其他類型（例如 TEXT）與中文圖層。用同版 AutoCAD 的原生清點或配對 AC1032 ASCII DXF 取得獨立的 Model Handle、類型與層清單。P1 驗收窗口由操作者安排已核准副本使用現有固定路徑，保管原副本及其 SHA，驗收結束還原。資料留在本機私人且 ignored 的位置。
 
 ## P0-B Prompt 草案
 

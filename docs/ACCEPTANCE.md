@@ -48,3 +48,9 @@
 正式部署狀態為 `CLEAN_WITH_DEPLOYMENT_CHECK_PENDING`。工作樹整理保留原始檔案，部署核對限於離線。
 
 2026-11-30 補記。上列部署狀態是 2026-11-29 的原驗收結論。依正式專案交接，新路徑原生唯讀部署隨後完成實機驗證。新路徑寫入、QSAVE 與重開仍待重驗。
+
+## P0-B 離線回歸基線
+
+2026-11-30，`P0_BASELINE_PASS`。Intel x86_64、Xcode 16.3（16E140）、ObjectARX for Mac 2027、Python 3.13.14，依賴版本符合 `config/requirements.txt`。本機 Bundle 架構、ad-hoc 簽章與上列 SHA-256 均吻合。DXF、DWG 模板與目前固定副本的 SHA-256 符合 [P0-A 取證](V2_PLAN.md#p0-a-取證)。
+
+`.venv/bin/python -B -m unittest discover -s tests -p test_v1_baseline.py -v`，17 PASS、0 FAIL、0 SKIP。live metadata 為 **MOCK／OFFLINE PASS**。現行 live list 回 `NATIVE_METHOD_UNAVAILABLE`，快照需顯式選取。Socket 回應限 4096 bytes，含 LF；另以匿名 socketpair 證實 Python 仍會送出 4097 bytes 的請求，送件上限留待 P1-A。P0-B 未進行新的 AutoCAD 實機驗收。
