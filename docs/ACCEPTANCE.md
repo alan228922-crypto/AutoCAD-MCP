@@ -62,3 +62,19 @@
 Xcode 16.3、ObjectARX for Mac 2027、x86_64 Release Build 通過。輸出位於 `build/p1-a/products/Release/WriteMVPBridge.bundle`，ad-hoc 簽章通過 `codesign --verify --strict`，執行檔 SHA-256 `397f37412598b3422ced24812998769e9596945d46c1b46ef0a60a261aa98313`。正式路徑原 Bundle 的 SHA-256 與 P0-B 一致。
 
 P1-B 仍須核對 AutoCAD APPLOAD、Codex 全鏈、空白及非空白 DWG、實際變更事件、跨頁無漏無重、busy/modal 與主執行緒耗時。非空白 DWG 狀態為 `P1_B_FIXTURE_PENDING`。
+
+## P1-B 實機驗收
+
+2026-11-30 啟動前檢查。P1-A Commit `d60a2785711509cc68345d74ea5d43b4e29a5bee`。離線 `unittest` 33 項通過。候選 Bundle 的 x86_64 架構、ad-hoc 簽章與執行檔 SHA-256 均符合 P1-A。已安裝的 AutoCAD 2027 版本為 `26.0.60.171`，VS Code Codex Extension 為 `26.1120.50957`。
+
+合成來源 `runtime/p1b_fixture/P1B_Enumeration_Source.dxf` 的 SHA-256 為 `3511fae8fd424f110b2e97c8ec172842ad1b79ebbf667816da49e37e3c1cdaea`。獨立重讀 DXF 已確認 AC1032、毫米、零外部 Xref、Model Space 150 個頂層圖元（LINE 120、LWPOLYLINE 10、CIRCLE 8、ARC 6、INSERT 4、TEXT 2），另有 2 個 Paper Space 對照圖元。轉檔前 Handle、類型與圖層清單保留在私人 runtime，只用於核對合成來源。
+
+操作者以 AutoCAD 2027 轉存的 `P1B_Enumeration_Test.dwg` 為 AC1032，SHA-256 `8b1bfece54a61fef94d125599d0b037f5d59bbf5418e4472305378277d829a9f`。保存後獨立匯出的 AC1032 ASCII `P1B_Enumeration_Reference.dxf` SHA-256 為 `11195f1fc6598e966cf41538bbcc815c1be27caa2630a32cb73f9ae5c19268b3`。Handle、類型、圖層及 Owner 與轉檔前獨立清單逐筆一致，Model Owner 為 `17`。
+
+- 經 APPLOAD 從 P1-A 候選路徑載入成功，同 UID 的私人 Socket 建立。原始空白副本由正式 VS Code Codex Extension 的 `list_entities` 取回 `entities=[]`、`next_cursor=null`，Request ID `f773f57176774cd3b5f8a0019152ec7b`，原生回應 332 bytes。
+- 同一 Extension 驗收非空白受控副本。12 頁累計 150 個唯一 Handle，與保存後 DXF 的 Handle、類型、圖層及 Owner 比對零差異。中文圖層及 2 個 TEXT 均正確，2 個 Paper Space 對照圖元皆未進入 Model 清單。首末 Request ID 為 `af1c27ff60434ed3a2d7662f3082e09f`、`7a10449c07fe4a05b21a9551a30c038d`，末頁游標為 null。單頁 99.170–137.960 ms、最大 4061 bytes，list wire 累計 1251.172 ms，含 capability 累計 2077.873 ms。時間為 Socket 往返量測。
+- 獨立唯讀 Socket 測試。人工 LINE、Undo、Redo、非核准文件切換、同 Session 關閉重開及受控保存皆使對應舊游標回 `CURSOR_STALE`。人工編輯前及 Undo／Redo 前的 revision 分別為 0、7、28，Redo 後為 53。新請求在暫用圖回 `ACTIVE_DRAWING_MISMATCH`。
+- LINE 命令等待輸入時回 `DRAWING_BUSY`。開檔模態對話框期間逾時 5 秒，回 `NATIVE_UNAVAILABLE`，沒有頁面。以 AX 點選圖紙／版面頁籤曾令 AutoCAD 停在 `LITabControl selectTab:` 的巢狀事件迴圈，Socket 逾時。實際指標操作與 Escape 後恢復，重開可以重新查詢。此現象未證實由 Bridge 引起。
+- 空白副本首次退出與合成副本一度關閉時觀測到未計畫的 AutoCAD 保存。空白的原始版本可由 SHA 相同的模板與 `.bak` 核對，合成來源與獨立參考檔維持原 SHA。另在已重新開啟的受控副本上以 AutoCAD 正常保存命令單獨驗證保存事件，未啟用 MCP 寫入。
+
+2026-12-01 收尾，`P1_B_LIVE_ACCEPTANCE_PASS`。重啟後補建同 UID 的 0700 私有 Socket 目錄，沿原路徑重新載入同一候選 Bundle。以唯讀方式開啟由原始 fixture 重建的受控副本；新 Native Session 的首／續頁 Request ID 為 `9452ac3b8fd743368f48eb55d16dc56f`、`5bc04ca975ff41e5bc897c87aa6c1e46`。游標的 Session 識別不同，前一 Session 游標由 `f5d93f7e9b78456198401e9d43615c41` 回 `CURSOR_STALE`。AutoCAD 正常退出，Socket 消失，隔離 Code 視窗關閉且臨時 MCP 設定停用。空白 runtime 副本已原子還原並核對 SHA-256 `0293599a757f2c9e24f58cc0f7a0263e5f246ccb6da7d4ad439aa62e17c5b93e`，正式模板、DXF 與兩份 Bundle 的 SHA-256 一致。
