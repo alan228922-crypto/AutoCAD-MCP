@@ -68,13 +68,13 @@ class V1McpBaseline(unittest.TestCase):
             server.execute(tool, arguments, live=live, write=write)
         self.assertEqual(error.exception.code, code)
 
-    def test_three_closed_tool_schemas(self):
+    def test_closed_tool_schemas(self):
         fields = {
             "get_drawing_info": {"source"},
             "list_entities": {"source", "layout", "offset", "limit", "drawing_id", "types", "cursor"},
             "draw_line": {"target_dwg", "space", "start_wcs", "end_wcs", "layer"},
         }
-        self.assertEqual(set(server.SCHEMAS), set(fields))
+        self.assertEqual(set(server.SCHEMAS), set(fields) | {"get_entity", "list_layers"})
         self.assertEqual(client.approved_arguments(), LINE_ARGUMENTS)
         for tool, names in fields.items():
             with self.subTest(tool=tool):

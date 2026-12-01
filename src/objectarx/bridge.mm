@@ -10,6 +10,9 @@
 #include <dbmain.h>
 #include <dbsymtb.h>
 #include <dbents.h>
+#include <dbpl.h>
+#include <dbdynblk.h>
+#include <rxclass.h>
 #include <dbtrans.h>
 #include <dbhandle.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -19,6 +22,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <codecvt>
 #include <cstdlib>
 #include <cstring>
@@ -202,7 +206,10 @@ private:
 LiveDrawingState liveDrawing;
 std::unique_ptr<LiveCursor> liveCursor;
 
-NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
+using LiveQuery = NSDictionary* (*)(NSString*, NSDictionary*, AcDbDatabase*, const LiveScope&, uint64_t,
+                                    Clock::time_point);
+
+NSDictionary* withLiveDrawing(NSString* identifier, NSDictionary* fields, LiveQuery query) {
     const auto started = Clock::now();
     if (!NSThread.isMainThread) return @{@"error": @"MAIN_THREAD_REQUIRED"};
     auto* manager = acDocManager;
@@ -223,6 +230,38 @@ NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
     if (!readTargetIdentity(identity)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
     if (NSString* error = liveDrawing.bind(document, db, identity)) return @{@"error": error};
 
+    const LiveScope scope{liveDrawing.token(), liveDrawing.revision(), nil, 0};
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        started.time_since_epoch()).count());
+    auto* result = query(identifier, fields, db, scope, now, started);
+    struct stat after{};
+    if (!liveDrawing.unchanged(scope) || manager->mdiActiveDocument() != document ||
+        manager->curDocument() != document) return @{@"error": @"CURSOR_STALE"};
+    if (!readTargetIdentity(after) || !sameTarget(identity, after)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+    return result;
+}
+
+NSDictionary* entitySummary(AcDbDatabase* db, AcDbEntity* entity, NSString* owner) {
+    NSString* handle = handleFor(entity->objectId()).uppercaseString;
+    auto* entityClass = entity->isA();
+    NSString* type = entityClass ? fromAcad(db->classDxfName(entityClass)) : nil;
+    if (!validEntityType(type) && entityClass) type = fromAcad(entityClass->dxfName());
+    if (!validEntityType(type)) type = @"UNKNOWN";
+    AcString layerName;
+    if (entity->layer(layerName) != Acad::eOk) return nil;
+    NSString* layer = fromAcad(layerName.kACharPtr());
+    if (!validHandle(handle) || !validLayerName(layer)) return nil;
+    return @{@"handle":handle, @"owner_handle":owner, @"type":type, @"layer":layer};
+}
+
+bool lookupHandle(AcDbDatabase* db, NSString* handle, AcDbObjectId& id) {
+    const AcDbHandle value(static_cast<Adesk::UInt64>(std::strtoull(handle.UTF8String, nullptr, 16)));
+    return db->getAcDbObjectId(id, false, value, 0) == Acad::eOk && !id.isNull() &&
+        id.isValid() && !id.isErased() && !id.isEffectivelyErased() && id.database() == db;
+}
+
+NSDictionary* listModel(NSString* identifier, NSDictionary* fields, AcDbDatabase* db, const LiveScope& drawing,
+                        uint64_t now, Clock::time_point started) {
     AcDbBlockTable* rawTable = nullptr;
     if (db->getBlockTable(rawTable, AcDb::kForRead) != Acad::eOk || !rawTable) {
         return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
@@ -236,9 +275,7 @@ NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
     const AcDbObjectId modelId = model->objectId();
     NSString* owner = handleFor(modelId).uppercaseString;
     if (!validHandle(owner) || !liveCursor) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
-    const LiveScope scope{liveDrawing.token(), liveDrawing.revision(), owner, liveFilter(fields[@"types"])};
-    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-        started.time_since_epoch()).count());
+    const LiveScope scope{drawing.document, drawing.revision, owner, liveFilter(fields[@"types"])};
 
     AcDbBlockTableRecordIterator* rawIterator = nullptr;
     if (model->newIterator(rawIterator) != Acad::eOk || !rawIterator) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
@@ -247,10 +284,9 @@ NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
         NSString* position = nil;
         if (NSString* error = liveCursor->resume(token, scope, now, &position)) return @{@"error": error};
         AcDbObjectId id;
-        const AcDbHandle handle(static_cast<Adesk::UInt64>(std::strtoull(position.UTF8String, nullptr, 16)));
-        if (db->getAcDbObjectId(id, false, handle, 0) != Acad::eOk ||
-            id.isNull() || !id.isValid() || id.isErased() || id.isEffectivelyErased() || id.database() != db ||
-            iterator->seek(id) != Acad::eOk || iterator->done()) return @{@"error": @"CURSOR_STALE"};
+        if (!lookupHandle(db, position, id) || iterator->seek(id) != Acad::eOk || iterator->done()) {
+            return @{@"error": @"CURSOR_STALE"};
+        }
         AcDbObjectId found;
         if (iterator->getEntityId(found) != Acad::eOk || found != id) return @{@"error": @"CURSOR_STALE"};
         iterator->step();
@@ -262,27 +298,255 @@ NSDictionary* listDrawing(NSString* identifier, NSDictionary* fields) {
         std::unique_ptr<AcDbEntity, CloseAcadObject<AcDbEntity>> entity(rawEntity);
         const auto id = entity->objectId();
         if (entity->ownerId() != modelId || id.database() != db) return nil;
-        NSString* handle = handleFor(id).uppercaseString;
-        auto* entityClass = entity->isA();
-        NSString* type = entityClass ? fromAcad(db->classDxfName(entityClass)) : nil;
-        if (!validEntityType(type) && entityClass) type = fromAcad(entityClass->dxfName());
-        if (!validEntityType(type)) type = @"UNKNOWN";
-        AcString layerName;
-        if (entity->layer(layerName) != Acad::eOk) return nil;
-        NSString* layer = fromAcad(layerName.kACharPtr());
-        if (!validHandle(handle) || !validLayerName(layer)) return nil;
-        return @{@"handle":handle, @"owner_handle":owner, @"type":type, @"layer":layer};
+        return entitySummary(db, entity.get(), owner);
     };
-    NSDictionary* result = livePage(identifier, scope, *liveCursor, now, [fields[@"limit"] unsignedIntegerValue],
+    return livePage(identifier, scope, *liveCursor, now, [fields[@"limit"] unsignedIntegerValue],
         started + std::chrono::milliseconds(25), [&] { return iterator->done(); }, read, [&] { iterator->step(); });
-    iterator.reset();
-    model.reset();
+}
+
+NSDictionary* listDrawing(NSString* id, NSDictionary* fields) {
+    return withLiveDrawing(id, fields, listModel);
+}
+
+NSArray* normal(const AcGeVector3d& vector) {
+    return @[@(vector.x), @(vector.y), @(vector.z)];
+}
+
+NSDictionary* blockGeometry(AcDbDatabase* db, AcDbBlockReference* block) {
+    AcDbBlockTableRecord* raw = nullptr;
+    const auto blockId = block->blockTableRecord();
+    if (blockId.database() != db || acdbOpenObject(raw, blockId, AcDb::kForRead) != Acad::eOk || !raw) return nil;
+    std::unique_ptr<AcDbBlockTableRecord, CloseAcadObject<AcDbBlockTableRecord>> record(raw);
+    AcString rawName;
+    if (record->getName(rawName) != Acad::eOk) return nil;
+    NSString* name = fromAcad(rawName.kACharPtr());
+    if (!validLayerName(name)) return nil;
+    const auto matrix = block->blockTransform();
+    NSMutableArray* rows = [NSMutableArray arrayWithCapacity:4];
+    for (const auto& row : matrix.entry) [rows addObject:@[@(row[0]), @(row[1]), @(row[2]), @(row[3])]];
+    const auto scale = block->scaleFactors();
+    AcDbDynBlockReference dynamic(block->objectId());
+    return @{@"block_name":name, @"insertion_wcs":point(block->position()), @"normal_wcs":normal(block->normal()),
+             @"scale_xyz":@[@(scale.sx), @(scale.sy), @(scale.sz)], @"rotation_rad_ocs":@(block->rotation()),
+             @"is_xref":@(record->isFromExternalReference() || record->isFromOverlayReference()),
+             @"is_dynamic":@(dynamic.isDynamicBlock()), @"block_to_wcs":rows};
+}
+
+NSDictionary* curveGeometry(AcDbEntity* entity) {
+    const auto* cls = entity->isA();
+    if (cls == AcDbLine::desc()) {
+        auto* line = AcDbLine::cast(entity);
+        auto start = line->startPoint(), end = line->endPoint();
+        return @{@"start_wcs":point(start), @"end_wcs":point(end), @"length":@(start.distanceTo(end)),
+                 @"normal_wcs":normal(line->normal()), @"thickness":@(line->thickness())};
+    }
+    if (cls == AcDbCircle::desc()) {
+        auto* circle = AcDbCircle::cast(entity);
+        if (!(circle->radius() > 0)) return nil;
+        return @{@"center_wcs":point(circle->center()), @"radius":@(circle->radius()),
+                 @"normal_wcs":normal(circle->normal()), @"thickness":@(circle->thickness())};
+    }
+    auto* arc = AcDbArc::cast(entity);
+    if (!(arc->radius() > 0 && arc->totalAngle() > 0)) return nil;
+    return @{@"center_wcs":point(arc->center()), @"radius":@(arc->radius()),
+             @"normal_wcs":normal(arc->normal()), @"thickness":@(arc->thickness()),
+             @"start_rad_ocs":@(arc->startAngle()), @"end_rad_ocs":@(arc->endAngle()),
+             @"sweep_rad":@(arc->totalAngle())};
+}
+
+NSDictionary* polylinePage(NSString* identifier, NSDictionary* fields, NSMutableDictionary* result,
+                           NSMutableDictionary* entity, AcDbPolyline* polyline, const LiveScope& scope,
+                           uint64_t now, uint64_t offset) {
+    const auto count = polyline->numVerts();
+    if (offset && offset >= count) return @{@"error":@"INVALID_CURSOR"};
+    double constant = 0;
+    const auto widthStatus = polyline->getConstantWidth(constant);
+    if (widthStatus != Acad::eOk && widthStatus != Acad::eInvalidInput) return @{@"error":@"ENTITY_READ_FAILED"};
+    if (widthStatus == Acad::eOk && !(constant >= 0)) return @{@"error":@"INVALID_GEOMETRY"};
+    NSMutableDictionary* geometry = [@{@"closed":@(polyline->isClosed()), @"elevation":@(polyline->elevation()),
+        @"normal_wcs":normal(polyline->normal()), @"thickness":@(polyline->thickness()),
+        @"constant_width":widthStatus == Acad::eOk ? (id)@(constant) : NSNull.null,
+        @"vertex_count":@(count), @"vertex_offset":@(offset)} mutableCopy];
+    if (![NSJSONSerialization isValidJSONObject:geometry]) return @{@"error":@"INVALID_GEOMETRY"};
+    entity[@"geometry"] = geometry;
+    NSUInteger limit = fields[@"vertex_limit"] ? [fields[@"vertex_limit"] unsignedIntegerValue] : 20;
+    bool bulges = polyline->hasBulges();
+    bool widths = widthStatus != Acad::eOk && polyline->hasWidth();
+    return detailPage(identifier, result, geometry, @"vertices", offset, count, limit,
+        [&](NSUInteger index) -> NSDictionary* {
+            const auto i = static_cast<unsigned int>(index);
+            AcGePoint2d ocs;
+            AcGePoint3d wcs;
+            double bulge = 0, startWidth = widthStatus == Acad::eOk ? constant : 0, endWidth = startWidth;
+            if (polyline->getPointAt(i, ocs) != Acad::eOk || polyline->getPointAt(i, wcs) != Acad::eOk ||
+                (bulges && polyline->getBulgeAt(i, bulge) != Acad::eOk) ||
+                (widths && polyline->getWidthsAt(i, startWidth, endWidth) != Acad::eOk) ||
+                !(startWidth >= 0 && endWidth >= 0)) return nil;
+            return @{@"xy_ocs":@[@(ocs.x), @(ocs.y)], @"point_wcs":point(wcs), @"bulge":@(bulge),
+                     @"start_width":@(startWidth), @"end_width":@(endWidth)};
+        }, [&](NSUInteger i, NSDictionary*) {
+            return liveCursor->make(scope, [NSString stringWithFormat:@"%lX", (unsigned long)(i + 1)], now);
+        });
+}
+
+NSDictionary* entityDetails(NSString* identifier, NSDictionary* fields, AcDbDatabase* db, const LiveScope& scope,
+                            uint64_t now, Clock::time_point) {
+    AcDbBlockTable* rawTable = nullptr;
+    if (db->getBlockTable(rawTable, AcDb::kForRead) != Acad::eOk || !rawTable) {
+        return @{@"error":@"MODEL_SPACE_UNAVAILABLE"};
+    }
+    std::unique_ptr<AcDbBlockTable, CloseAcadObject<AcDbBlockTable>> table(rawTable);
+    AcDbObjectId model;
+    if (table->getAt(ACDB_MODEL_SPACE, model) != Acad::eOk) return @{@"error":@"MODEL_SPACE_UNAVAILABLE"};
     table.reset();
-    struct stat after{};
-    if (!liveDrawing.unchanged(scope) || manager->mdiActiveDocument() != document ||
-        manager->curDocument() != document) return @{@"error": @"CURSOR_STALE"};
-    if (!readTargetIdentity(after) || !sameTarget(identity, after)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+    NSString* owner = handleFor(model).uppercaseString;
+    if (!validHandle(owner) || !liveCursor) return @{@"error":@"MODEL_SPACE_UNAVAILABLE"};
+    const LiveScope vertexScope{scope.document, scope.revision, fields[@"handle"], kVertexCursor};
+    uint64_t offset = 0;
+    if (id token = fields[@"cursor"]) {
+        NSString* position = nil;
+        if (NSString* error = liveCursor->resume(token, vertexScope, now, &position)) return @{@"error":error};
+        offset = std::strtoull(position.UTF8String, nullptr, 16);
+    }
+    AcDbObjectId objectId;
+    if (!lookupHandle(db, fields[@"handle"], objectId)) return @{@"error":@"ENTITY_NOT_FOUND"};
+    AcDbObject* raw = nullptr;
+    if (acdbOpenObject(raw, objectId, AcDb::kForRead, false) != Acad::eOk || !raw) {
+        return @{@"error":@"ENTITY_READ_FAILED"};
+    }
+    std::unique_ptr<AcDbObject, CloseAcadObject<AcDbObject>> object(raw);
+    auto* entity = AcDbEntity::cast(object.get());
+    if (!entity || entity->ownerId() != model) return @{@"error":@"ENTITY_OUTSIDE_MODEL"};
+    NSMutableDictionary* summary = [entitySummary(db, entity, owner) mutableCopy];
+    if (!summary) return @{@"error":@"ENTITY_READ_FAILED"};
+    auto* result = liveIdentity(scope);
+    result[@"space"] = @"Model";
+    result[@"model_owner_handle"] = owner;
+    result[@"entity"] = summary;
+    summary[@"geometry_error"] = NSNull.null;
+    const auto* cls = entity->isA();
+    if (cls == AcDbPolyline::desc()) {
+        return polylinePage(identifier, fields, result, summary, AcDbPolyline::cast(entity), vertexScope, now, offset);
+    }
+    if (fields[@"cursor"] || fields[@"vertex_limit"]) return @{@"error":@"INVALID_ARGUMENT"};
+    NSDictionary* geometry = nil;
+    if (cls == AcDbBlockReference::desc()) {
+        geometry = blockGeometry(db, AcDbBlockReference::cast(entity));
+    } else if (cls == AcDbLine::desc() || cls == AcDbCircle::desc() || cls == AcDbArc::desc()) {
+        geometry = curveGeometry(entity);
+    } else {
+        summary[@"geometry"] = NSNull.null;
+        summary[@"geometry_error"] = @"UNSUPPORTED_ENTITY_TYPE";
+        return result;
+    }
+    if (!geometry || ![NSJSONSerialization isValidJSONObject:geometry]) return @{@"error":@"INVALID_GEOMETRY"};
+    summary[@"geometry"] = geometry;
     return result;
+}
+
+NSDictionary* layerRow(AcDbLayerTableRecord* record, NSMutableDictionary* linetypeNames) {
+    NSString* handle = handleFor(record->objectId()).uppercaseString;
+    AcString layerName;
+    const auto linetypeId = record->linetypeObjectId();
+    if (!validHandle(handle) || record->getName(layerName) != Acad::eOk ||
+        linetypeId.database() != record->objectId().database()) return nil;
+    NSString* name = fromAcad(layerName.kACharPtr());
+    NSString* linetypeHandle = handleFor(linetypeId).uppercaseString;
+    if (!validLayerName(name) || !validHandle(linetypeHandle)) return nil;
+    NSString* line = linetypeNames[linetypeHandle];
+    if (!line) {
+        AcDbLinetypeTableRecord* raw = nullptr;
+        if (acdbOpenObject(raw, linetypeId, AcDb::kForRead) != Acad::eOk || !raw) return nil;
+        std::unique_ptr<AcDbLinetypeTableRecord, CloseAcadObject<AcDbLinetypeTableRecord>> linetype(raw);
+        AcString linetypeName;
+        if (linetype->getName(linetypeName) != Acad::eOk) return nil;
+        line = fromAcad(linetypeName.kACharPtr());
+        if (!validLayerName(line)) return nil;
+        linetypeNames[linetypeHandle] = line;
+    }
+    const auto color = record->color();
+    bool off = record->isOff(), frozen = record->isFrozen(), locked = record->isLocked();
+    bool dependent = record->isDependent();
+    return @{@"handle":handle, @"name":name, @"linetype":line, @"is_off":@(off), @"is_frozen":@(frozen),
+             @"is_locked":@(locked), @"is_dependent":@(dependent),
+             @"usable_for_write":@(!(off || frozen || locked || dependent)),
+             @"color_aci":color.isByColor() ? (id)NSNull.null : @(color.colorIndex()),
+             @"true_color":color.isByColor() ? (id)@[@(color.red()), @(color.green()), @(color.blue())] : NSNull.null};
+}
+
+// Only immutable JSON values are held across calls, for one active generation/revision.
+struct LayerCache {
+    NSString* document;
+    NSString* table;
+    uint64_t revision = 0;
+    NSArray* rows;
+};
+LayerCache layerCache;
+
+NSDictionary* layerDetails(NSString* identifier, NSDictionary* fields, AcDbDatabase* db, const LiveScope& drawing,
+                           uint64_t now, Clock::time_point) {
+    AcDbLayerTable* raw = nullptr;
+    if (db->getLayerTable(raw, AcDb::kForRead) != Acad::eOk || !raw) return @{@"error":@"LAYER_TABLE_UNAVAILABLE"};
+    std::unique_ptr<AcDbLayerTable, CloseAcadObject<AcDbLayerTable>> table(raw);
+    NSString* handle = handleFor(table->objectId()).uppercaseString;
+    if (!validHandle(handle) || !liveCursor) return @{@"error":@"LAYER_TABLE_UNAVAILABLE"};
+    const LiveScope scope{drawing.document, drawing.revision, handle, kLayerCursor};
+    NSString* position = nil;
+    if (id token = fields[@"cursor"]) {
+        if (NSString* error = liveCursor->resume(token, scope, now, &position)) return @{@"error":error};
+    }
+
+    if (![layerCache.document isEqual:scope.document] || ![layerCache.table isEqual:handle] ||
+        layerCache.revision != scope.revision) {
+        AcDbLayerTableIterator* rawIterator = nullptr;
+        if (table->newIterator(rawIterator) != Acad::eOk || !rawIterator) return @{@"error":@"LAYER_TABLE_UNAVAILABLE"};
+        std::unique_ptr<AcDbLayerTableIterator> iterator(rawIterator);
+        NSMutableArray* rows = [NSMutableArray array];
+        NSMutableSet* handles = [NSMutableSet set];
+        NSMutableDictionary* linetypeNames = [NSMutableDictionary dictionary];
+        for (; !iterator->done(); iterator->step()) {
+            if (rows.count >= 4096) return @{@"error":@"LAYER_LIMIT_EXCEEDED"};
+            @autoreleasepool {
+                AcDbLayerTableRecord* rawRecord = nullptr;
+                if (iterator->getRecord(rawRecord, AcDb::kForRead, false) != Acad::eOk || !rawRecord) {
+                    return @{@"error":@"LAYER_READ_FAILED"};
+                }
+                std::unique_ptr<AcDbLayerTableRecord, CloseAcadObject<AcDbLayerTableRecord>> record(rawRecord);
+                NSDictionary* row = layerRow(record.get(), linetypeNames);
+                if (!row || [handles containsObject:row[@"handle"]]) return @{@"error":@"LAYER_READ_FAILED"};
+                [rows addObject:row];
+                [handles addObject:row[@"handle"]];
+            }
+        }
+        [rows sortUsingComparator:^NSComparisonResult(NSDictionary* left, NSDictionary* right) {
+            NSString* a = left[@"handle"], *b = right[@"handle"];
+            if (a.length != b.length) return a.length < b.length ? NSOrderedAscending : NSOrderedDescending;
+            return [a compare:b options:NSLiteralSearch];
+        }];
+        layerCache = {scope.document, handle, scope.revision, [rows copy]};
+    }
+    NSArray* rows = layerCache.rows;
+    NSUInteger offset = 0;
+    if (position) {
+        NSUInteger last = [rows indexOfObjectPassingTest:^BOOL(NSDictionary* row, NSUInteger, BOOL*) {
+            return [row[@"handle"] isEqual:position];
+        }];
+        if (last == NSNotFound || last + 1 == rows.count) return @{@"error":@"CURSOR_STALE"};
+        offset = last + 1;
+    }
+    auto* result = liveIdentity(scope);
+    result[@"layer_table_handle"] = handle;
+    return detailPage(identifier, result, result, @"layers", offset, rows.count, [fields[@"limit"] unsignedIntegerValue],
+        [&](NSUInteger i) -> NSDictionary* { return rows[i]; },
+        [&](NSUInteger, NSDictionary* row) { return liveCursor->make(scope, row[@"handle"], now); });
+}
+
+NSDictionary* getEntity(NSString* id, NSDictionary* fields) {
+    return withLiveDrawing(id, fields, entityDetails);
+}
+
+NSDictionary* listLayers(NSString* id, NSDictionary* fields) {
+    return withLiveDrawing(id, fields, layerDetails);
 }
 
 NSDictionary* readDrawing() {
@@ -687,7 +951,7 @@ private:
                 char trailing;
                 if (recv(client_, &trailing, 1, MSG_PEEK) > 0) input_.push_back(trailing);
             }
-            output_ = reply(input_, readDrawing, drawLine, listDrawing);
+            output_ = reply(input_, readDrawing, drawLine, listDrawing, getEntity, listLayers);
             if (output_.empty() || output_.size() > kMaxFrame) {
                 closeClient();
                 return;

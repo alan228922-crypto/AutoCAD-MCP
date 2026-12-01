@@ -1,5 +1,6 @@
 """Shared MCP tools, snapshot reading, and one-use write authorization."""
 import asyncio
+import re
 from collections import Counter
 from contextlib import redirect_stdout
 import hashlib
@@ -33,6 +34,9 @@ def schema(properties, required=()):
             "additionalProperties": False}
 
 
+PAGE_LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
+CURSOR_INPUT = {"type": "string", "minLength": 1, "maxLength": 256}
+
 SCHEMAS = {
     "get_drawing_info": schema({"source": SOURCE}),
     "list_entities": schema({"source": SOURCE, "layout": LAYOUT,
@@ -42,6 +46,10 @@ SCHEMAS = {
                              "types": {"type": "array", "minItems": 1, "maxItems": 5,
                                        "uniqueItems": True, "items": {"enum": list(LIVE_TYPES)}},
                              "cursor": {"type": "string", "minLength": 1, "maxLength": 256}}),
+    "get_entity": schema({"drawing_id": {"const": "legacy"}, "handle": {"type": "string"},
+                          "vertex_limit": PAGE_LIMIT, "cursor": CURSOR_INPUT}, ("drawing_id", "handle")),
+    "list_layers": schema({"drawing_id": {"const": "legacy"}, "limit": PAGE_LIMIT,
+                           "cursor": CURSOR_INPUT}, ("drawing_id",)),
     "draw_line": schema({"target_dwg": {"type": "string"}, "space": {"const": "Model"},
                          "start_wcs": POINT, "end_wcs": POINT, "layer": {"const": "0"}},
                         ("target_dwg", "space", "start_wcs", "end_wcs", "layer")),
@@ -50,6 +58,8 @@ SCHEMAS = {
 DESCRIPTIONS = {
     "get_drawing_info": "Read the current allowlisted AutoCAD drawing, or explicitly select the fixed DXF snapshot.",
     "list_entities": "Page through live Model Space summaries using next_cursor, or use layout and offset for the fixed DXF snapshot.",
+    "get_entity": "Read geometry for one live Model Space handle. Use next_cursor for polyline vertices.",
+    "list_layers": "List the live drawing's layers in ascending handle order.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
@@ -163,6 +173,19 @@ def execute(tool, arguments, live, write):
                 "INVALID_GEOMETRY", "Finite, distinct WCS endpoints are required.")
         require(live and write, "WRITE_DISABLED", "DWG writing is disabled in this candidate launch.")
         return native(tool, arguments)
+    if tool in {"get_entity", "list_layers"}:
+        require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
+        fields = dict(arguments)
+        if tool == "get_entity":
+            handle = fields["handle"]
+            require(re.fullmatch(r"[0-9A-Fa-f]{1,16}", handle) and int(handle, 16) != 0,
+                    "INVALID_ARGUMENT", "Handle must be a nonzero hexadecimal value of at most 16 digits.")
+            fields["handle"] = format(int(handle, 16), "X")
+            if "vertex_limit" in fields:
+                fields["vertex_limit"] = int(fields["vertex_limit"])
+        else:
+            fields["limit"] = int(fields.get("limit", 20))
+        return native(tool, fields)
     layout = arguments.get("layout", "Model")
     offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
     require(all(ord(char) >= 32 and ord(char) != 127 for char in layout), "INVALID_ARGUMENT", "Invalid layout name.")

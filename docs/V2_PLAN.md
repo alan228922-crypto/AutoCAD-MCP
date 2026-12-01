@@ -66,6 +66,7 @@ P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4
 - `acdocman.h` 提供 `isApplicationContext()`、`executeInApplicationContext()`、`isQuiescent()` 和文件建立、切換、銷毀事件。`dbmain.h` 提供 DB reactor 的安裝／移除、append、modify、erase、unappend、reappend、`goodbye`。可與既有 `SaveObserver` 一起維護文件世代及 revision。P1-B 須實測 timer context、busy/modal 行為、seek 成本及 edit、undo/redo、換圖、關閉重開的游標失效。
 - **P1-B fixture 已就緒**。操作者已轉存獨立 AC1032 DWG 並匯出參考 DXF。150 個 Model Handle、類型、圖層與 Owner 已獨立確認，包括中文圖層及 TEXT。驗收使用同 UID、0600、單一硬連結的受控副本，資料留在本機私人且 ignored 的位置。 [P1-B 實機驗收](ACCEPTANCE.md#p1-b-實機驗收)
 - **`P1_B_LIVE_ACCEPTANCE_PASS`**。正式 Codex Extension 完成空白及非空白原生唯讀驗收。非空白圖共 12 頁、150 個唯一 Handle，與獨立參考資料零差異。Cursor／Revision 驗收及 runtime 還原均已完成。 [完整證據與 UI 限制](ACCEPTANCE.md#p1-b-實機驗收)
+- **`P2_A_IMPLEMENTATION_PASS`**。原生 Handle 詳情和圖層分頁已通過離線與 Release 驗收。圖層快取每個文件世代／revision 最多掃描 4096 層，同一輪共用已讀線型名稱。首輪掃描在主執行緒完成，P2-B 須量測大圖層表的冷啟延遲並驗證實際幾何、依賴圖層與文件隔離。 [P2-A 驗收](ACCEPTANCE.md#p2-a-離線與-release-build)
 
 ## P0-B Prompt 草案
 

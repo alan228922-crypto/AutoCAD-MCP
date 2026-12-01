@@ -33,12 +33,13 @@ NSArray* supportedTypes() {
     return @[@"LINE", @"LWPOLYLINE", @"CIRCLE", @"ARC", @"INSERT"];
 }
 
+bool validLimit(id limit) {
+    return [limit isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)limit) != CFBooleanGetTypeID() &&
+        !CFNumberIsFloatType((__bridge CFNumberRef)limit) && [limit longLongValue] >= 1 && [limit longLongValue] <= 100;
+}
+
 bool validLiveFields(NSDictionary* fields) {
-    if (![fields[@"drawing_id"] isEqual:@"legacy"]) return false;
-    id limit = fields[@"limit"];
-    if (![limit isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)limit) == CFBooleanGetTypeID() ||
-        CFNumberIsFloatType((__bridge CFNumberRef)limit) || [limit longLongValue] < 1 ||
-        [limit longLongValue] > 100) return false;
+    if (![fields[@"drawing_id"] isEqual:@"legacy"] || !validLimit(fields[@"limit"])) return false;
     id types = fields[@"types"];
     if (types) {
         if (![types isKindOfClass:NSArray.class] || [types count] < 1 || [types count] > 5) return false;
@@ -46,6 +47,14 @@ bool validLiveFields(NSDictionary* fields) {
         if (unique.count != [types count] || ![unique isSubsetOfSet:[NSSet setWithArray:supportedTypes()]]) return false;
     }
     return fields.count == 2 + (types != nil) + (fields[@"cursor"] != nil);
+}
+
+bool validDetailFields(NSDictionary* fields, bool entity) {
+    if (![fields[@"drawing_id"] isEqual:@"legacy"]) return false;
+    id limit = fields[entity ? @"vertex_limit" : @"limit"];
+    if ((!entity || limit) && !validLimit(limit)) return false;
+    if (entity && !validHandle(fields[@"handle"])) return false;
+    return fields.count == 1 + entity + (limit != nil) + (fields[@"cursor"] != nil);
 }
 
 bool exactPoint(id p, double x) {
@@ -148,7 +157,7 @@ NSString* LiveCursor::resume(NSString* token, const LiveScope& scope, uint64_t n
     NSArray<NSString*>* parts = [token componentsSeparatedByString:@"."];
     uint64_t revision, expires, filter;
     if (parts.count != 8 || !validId(parts[0]) || !validId(parts[1]) || !decimal(parts[2], revision) ||
-        !decimal(parts[3], expires) || expires == 0 || !decimal(parts[4], filter) || filter > 31 ||
+        !decimal(parts[3], expires) || expires == 0 || !decimal(parts[4], filter) || filter > kVertexCursor ||
         !validHandle(parts[5]) || !validHandle(parts[6]) || parts[7].length != 64 ||
         !validId([parts[7] substringToIndex:32]) || !validId([parts[7] substringFromIndex:32])) {
         return @"INVALID_CURSOR";
@@ -162,9 +171,41 @@ NSString* LiveCursor::resume(NSString* token, const LiveScope& scope, uint64_t n
     for (size_t i = 0; i < 64; ++i) mismatch |= expected[i] ^ actual[i];
     if (mismatch || filter != scope.filter) return @"INVALID_CURSOR";
     if (![parts[1] isEqual:scope.document] || revision != scope.revision ||
-        ![parts[5] isEqual:scope.owner] || now >= expires) return @"CURSOR_STALE";
+        now >= expires) return @"CURSOR_STALE";
+    if (![parts[5] isEqual:scope.owner]) return filter == kVertexCursor ? @"INVALID_CURSOR" : @"CURSOR_STALE";
     *handle = parts[6];
     return nil;
+}
+
+NSMutableDictionary* liveIdentity(const LiveScope& scope) {
+    return [@{@"source": @"autocad_objectarx", @"drawing_id": @"legacy",
+              @"path": [NSString stringWithUTF8String:kTarget], @"document_token": scope.document,
+              @"revision": @(scope.revision)} mutableCopy];
+}
+
+NSDictionary* detailPage(NSString* identifier, NSMutableDictionary* result, NSMutableDictionary* page,
+                         NSString* key, NSUInteger offset, NSUInteger count, NSUInteger limit,
+                         const std::function<NSDictionary*(NSUInteger)>& read,
+                         const std::function<NSString*(NSUInteger, NSDictionary*)>& next) {
+    NSMutableArray* rows = [NSMutableArray array];
+    page[key] = rows;
+    page[@"next_cursor"] = NSNull.null;
+    for (NSUInteger i = offset; i < count && rows.count < limit; ++i) {
+        NSDictionary* item = read(i);
+        if (!item || ![NSJSONSerialization isValidJSONObject:item]) return @{@"error": @"INVALID_GEOMETRY"};
+        id previous = page[@"next_cursor"];
+        [rows addObject:item];
+        page[@"next_cursor"] = i + 1 == count ? (id)NSNull.null : next(i, item);
+        auto trial = envelope(identifier, true, result);
+        if (trial.empty()) return @{@"error": @"INVALID_GEOMETRY"};
+        if (trial.size() > kMaxFrame) {
+            [rows removeLastObject];
+            if (!rows.count) return @{@"error": @"ITEM_TOO_LARGE"};
+            page[@"next_cursor"] = previous;
+            break;
+        }
+    }
+    return result;
 }
 
 NSDictionary* livePage(NSString* identifier, const LiveScope& scope, const LiveCursor& cursor,
@@ -211,7 +252,8 @@ bool requestReady(const std::string& frame, bool endOfInput) {
     }
 }
 
-std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list) {
+std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
+                  DrawingLister entity, DrawingLister layers) {
     @autoreleasepool {
         const bool oversized = frame.size() > kMaxFrame;
         NSString* frameError = oversized ? @"FRAME_TOO_LARGE" : @"INVALID_FRAME";
@@ -238,12 +280,23 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
         NSDictionary* fields = params;
         if ([method isEqual:@"v2.capabilities"]) {
             if (fields.count != 0) return envelope(identifier, false, @{@"error": @"INVALID_REQUEST"});
-            return envelope(identifier, true, @{@"protocol": @2, @"max_frame_bytes": @(kMaxFrame),
-                                                @"methods": @[@"v2.capabilities", @"v2.list_entities"]});
+            NSMutableArray* methods = [@[@"v2.capabilities", @"v2.list_entities"] mutableCopy];
+            if (entity) [methods addObject:@"v2.get_entity"];
+            if (layers) [methods addObject:@"v2.list_layers"];
+            return envelope(identifier, true, @{@"protocol": @2, @"max_frame_bytes": @(kMaxFrame), @"methods": methods});
         }
         if ([method isEqual:@"v2.list_entities"]) {
             if (!validLiveFields(fields)) return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
             return boundedEnvelope(identifier, list(identifier, fields));
+        }
+        bool wantEntity = [method isEqual:@"v2.get_entity"];
+        if (wantEntity || [method isEqual:@"v2.list_layers"]) {
+            auto handler = wantEntity ? entity : layers;
+            if (!handler) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
+            if (!validDetailFields(fields, wantEntity)) {
+                return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
+            }
+            return boundedEnvelope(identifier, handler(identifier, fields));
         }
         if (!writing && ![method isEqualToString:@"get_drawing_info"]) {
             return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});

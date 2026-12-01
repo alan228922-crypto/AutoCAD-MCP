@@ -78,3 +78,11 @@ P1-B 仍須核對 AutoCAD APPLOAD、Codex 全鏈、空白及非空白 DWG、實�
 - 空白副本首次退出與合成副本一度關閉時觀測到未計畫的 AutoCAD 保存。空白的原始版本可由 SHA 相同的模板與 `.bak` 核對，合成來源與獨立參考檔維持原 SHA。另在已重新開啟的受控副本上以 AutoCAD 正常保存命令單獨驗證保存事件，未啟用 MCP 寫入。
 
 2026-12-01 收尾，`P1_B_LIVE_ACCEPTANCE_PASS`。重啟後補建同 UID 的 0700 私有 Socket 目錄，沿原路徑重新載入同一候選 Bundle。以唯讀方式開啟由原始 fixture 重建的受控副本；新 Native Session 的首／續頁 Request ID 為 `9452ac3b8fd743368f48eb55d16dc56f`、`5bc04ca975ff41e5bc897c87aa6c1e46`。游標的 Session 識別不同，前一 Session 游標由 `f5d93f7e9b78456198401e9d43615c41` 回 `CURSOR_STALE`。AutoCAD 正常退出，Socket 消失，隔離 Code 視窗關閉且臨時 MCP 設定停用。空白 runtime 副本已原子還原並核對 SHA-256 `0293599a757f2c9e24f58cc0f7a0263e5f246ccb6da7d4ad439aa62e17c5b93e`，正式模板、DXF 與兩份 Bundle 的 SHA-256 一致。
+
+## P2-A 離線與 Release Build
+
+2026-12-01，`P2_A_IMPLEMENTATION_PASS`。`.venv/bin/python -B -m unittest discover -s tests -v` 通過 43 項，含既有 33 項及新增 10 項。P2-A 測試涵蓋 MCP 輸入與 native 回應驗證、Objective-C++ wire、4096／4097 bytes 雙向邊界、中文分頁和簽章游標，並以合成 DXF 對照傾斜 OCS、ARC 跨零及 INSERT 變換。擦除、其他 Owner 與跨圖紙案例的離線測試使用模擬資料，SDK 實機行為留待 P2-B。
+
+Xcode 16.3／ObjectARX for Mac 2027／C++17 x86_64 Release 編譯通過。候選位於 `build/p2-a/products/Release/WriteMVPBridge.bundle`，ad-hoc 簽章通過 `codesign --verify --strict`，執行檔 SHA-256 `746244af126403e4afe183d3d835870101e246569efd0a32fd20fba8e060ff15`。編譯保留七項 Autodesk SDK header 大小寫警告與兩項既有 C++ 字元轉換棄用警告。v1 與 P1 候選 Bundle 的 SHA-256 維持原值。
+
+P2-B 待實機比對五種幾何、長折線、Paper／巢狀／擦除 Handle、依賴圖層及中英名稱、同 Handle 跨圖紙、模態拒絕與圖層快取冷啟耗時。

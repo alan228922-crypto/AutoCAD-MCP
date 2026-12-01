@@ -38,14 +38,15 @@ MCP 名稱與欄位如下。物件欄位採封閉 schema。所有圖元操作限
 |---|---|---|
 | `get_drawing_info` | `source?`, `drawing_id?` | 顯式指定 `drawing_id` 時使用 v2 live，增加 `drawing_id,document_token,revision,model_owner_handle,active_layout`，以及既有 `name,path,layout,insunits,writable,dbmod`。相容路徑保留舊 `model_space.entity_count/single_line`。v2 即時計數由列舉累積 |
 | `list_entities` | live `source?,layout?,drawing_id?,types?,limit?,cursor?` | `drawing_id,path,document_token,revision,space,model_owner_handle,entities,next_cursor`，列項 `{handle,owner_handle,type,layer}`。省略 `types` 時包含全部頂層存活圖元，無有效 DXF 名稱時以 `UNKNOWN` 摘要呈現。提供 `types` 時為五種支援類型的非空、去重集合。快照保留舊 `layout,offset,limit,total`。live 的 `offset:0` 相容首頁，offset 與 cursor 同傳回 `INVALID_ARGUMENT`，非 Model layout 回 `UNSUPPORTED_LAYOUT` |
-| `get_entity` | `drawing_id,handle,vertex_limit?,cursor?` | `drawing_id,document_token,revision,space,entity`。entity 包含摘要欄位及下列 geometry。未知類型回摘要、`geometry:null`、`geometry_error:"UNSUPPORTED_ENTITY_TYPE"`。僅 LWPOLYLINE 接受頂點分頁欄位 |
-| `list_layers` | `drawing_id,limit?,cursor?` | `drawing_id,document_token,revision,layers,next_cursor`。列項 `{handle,name,is_off,is_frozen,is_locked,is_dependent,usable_for_write}`，可寫判定要求四種限制旗標皆 false |
+| `get_entity` | `drawing_id,handle,vertex_limit?,cursor?` | `drawing_id,path,document_token,revision,space,model_owner_handle,entity`。entity 包含摘要欄位、geometry 和 geometry_error。未知或非標準類型回摘要、`geometry:null`、`geometry_error:"UNSUPPORTED_ENTITY_TYPE"`。僅 LWPOLYLINE 接受頂點分頁欄位 |
+| `list_layers` | `drawing_id,limit?,cursor?` | `drawing_id,path,document_token,revision,layer_table_handle,layers,next_cursor`。列項含 `handle,name,is_off,is_frozen,is_locked,is_dependent,usable_for_write,linetype,color_aci,true_color`。RGB 用三個 0–255 整數，與 ACI 互斥，未使用的欄位為 null。四個限制旗標均為 false 時 `usable_for_write` 才為 true |
 | `list_approved_drawings` | `limit?,cursor?` | `drawings:[{drawing_id,name,writes_allowed}],next_cursor`。目錄版本變更使游標失效 |
 | `select_drawing` | `drawing_id` | 核對操作者已手動開啟且目前 active/current 的副本，回 `get_drawing_info` 的 v2 欄位。選擇結果由後續工具顯式傳 ID，沒有可被另一 MCP 呼叫覆寫的全域目標 |
 
 - `limit` 和 `vertex_limit` 為整數 1–100，預設 20，實際頁長受 byte 預算限制。所有分頁以 `next_cursor:null` 表示結尾。篩選後本頁可沒有列但有前進游標。空 Model Space 回空列與 null。4 KiB 放不下下一列時，該列延到下一頁。下一頁若仍裝不下單列才回 `ITEM_TOO_LARGE`。
 - Model Space 採 BTR iterator 原生順序。游標綁定 Bridge 實例、`drawing_id`、文件世代、revision、查詢方法與正規化篩選，記錄最後已掃描的 Handle。續頁在本次 callback 重開 BTR，解析最後 Handle，`seek(id)` 後從下一項開始。類型篩選不變更游標順序。圖層依 Handle 數值遞增，在 P2 對當前 revision 建立有界的純資料清單，最多 4096 層。超出回 `LAYER_LIMIT_EXCEEDED`。核准副本依 ID ASCII 排序。折線以頂點索引續頁，綁定同一圖元 Handle。游標為 Bridge 簽章的不透明字串，10 分鐘有效，查詢條件不符回 `INVALID_CURSOR`，revision、文件、Bridge 實例變更或逾期回 `CURSOR_STALE`。快照 offset 沿用既有方式。
 - Handle 接受 1–16 位非零 hex，輸出大寫且無前導零。原生使用 `db->getAcDbObjectId(id,false,handle,0)`，排除無效／已擦除／跨 DB 物件，開啟後檢查 `ownerId()==modelId`。找不到或擦除回 `ENTITY_NOT_FOUND`，其他空間或區塊回 `ENTITY_OUTSIDE_MODEL`。Handle 只在特定 DWG 內有意義。AutoCAD ObjectId、指標與資料庫物件引用留在原生端。
+- P2-A 的 MCP 新工具只接受 `drawing_id:"legacy"`，對應 `v2.get_entity`、`v2.list_layers`，由 Python 先探測 Bundle 能力。圖層游標綁定 LayerTable Handle 與上頁最後一筆 Handle，折線游標綁定圖元 Handle 與下一個頂點索引。兩種游標共用 P1 簽章格式並有各自的方法識別。
 - Bridge 用隨機 `document_token` 表示一次 active 文件世代，用單調 `revision` 表示該世代的變化。以文件／資料庫及既有儲存 reactor 觀測 append、modify、erase、undo/redo、切換、關閉、開啟及保存。保存與文件上下文失效時旋轉 token。對觀測無法證明安全的狀態保守失效。P1 實測迭代 seek、reactor 失效訊號與高圖元數耗時，P2 實測切圖、重開及同 Handle 跨副本。各 callback 結束釋放 iterator 與已開物件，revision 變更時禁止發佈該頁。
 - P1-A 將方法、`legacy` 及 Model 固定在游標用途，HMAC-SHA256 綁定 Bridge 實例、文件世代、Model Owner、revision、types 與最後已掃描的 Handle。原生使用單調時鐘判定 10 分鐘效期。Legacy 目標首次成功核對時記住磁碟檔身份，之後發現替換則拒絕，並以文件事件及成功保存事件管理身份。P1-A 採直接檢查 main thread、application context、active/current、quiescent 及 AppKit modal window。首次綁定前的同路徑檔案替換仍須由操作者保管核准副本，P2 的副本開啟綁定另有較嚴格契約。
 
@@ -55,11 +56,11 @@ MCP 名稱與欄位如下。物件欄位採封閉 schema。所有圖元操作限
 
 | 類型 | 讀取欄位與座標 |
 |---|---|
-| LINE | `start_wcs,end_wcs,normal_wcs,thickness`，以 `AcDbLine` 讀取端點 |
+| LINE | `start_wcs,end_wcs,length,normal_wcs,thickness`，以 `AcDbLine` 讀取端點和三維距離 |
 | LWPOLYLINE | `closed,elevation,normal_wcs,thickness,constant_width,vertex_count,vertex_offset,vertices,next_cursor`。逐點 `{xy_ocs,point_wcs,bulge,start_width,end_width}`，以 `AcDbPolyline::getPointAt` 的 2D／3D overload 與寬度、bulge getter 讀取，無適用的固定寬度傳 null |
 | CIRCLE | `center_wcs,radius,normal_wcs,thickness` |
 | ARC | `center_wcs,radius,normal_wcs,thickness,start_rad_ocs,end_rad_ocs,sweep_rad`，角度繞 OCS 法向，讀取實際 sweep，跨零不以單純角度相減推測 |
-| INSERT | 一般 `AcDbBlockReference` 的 `block_name,insertion_wcs,normal_wcs,scale_xyz,rotation_rad_ocs,is_xref,is_dynamic`，取實際引用的 BTR 名稱，可為匿名名稱。屬性、巢狀圖元與 Xref 內容不展開。MINSERT、proxy 或其他非標準衍生類型以摘要呈現 |
+| INSERT | 一般 `AcDbBlockReference` 的 `block_name,insertion_wcs,normal_wcs,scale_xyz,rotation_rad_ocs,is_xref,is_dynamic,block_to_wcs`。4×4 `blockTransform()` 依矩陣列輸出，乘以直欄齊次座標，把區塊定義座標轉到 WCS。取實際引用的 BTR 名稱，可為匿名名稱。屬性、巢狀圖元與 Xref 內容不展開。MINSERT、proxy 或其他非標準衍生類型以摘要呈現 |
 
 DXF 的 ARC、CIRCLE、INSERT 中心或插入點可能以 OCS 儲存。驗證轉換遵循 Autodesk 任意軸規則。原生點、DXF 點與 UCS 各自保留其座標標記，角度比較先將 DXF 的度轉成弧度。 [Autodesk OCS](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-D99F1509-E4E4-47A3-8691-92EA07DC88F5.htm) · [任意軸演算法](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-E19E5B42-0CC7-4EBA-B29F-5E1D595149EE.htm) · [ObjectARX 2027 ARC](https://help.autodesk.com/cloudhelp/2027/ENU/OARX-RefGuide/files/OARX-RefGuide-__MEMBERTYPE_Methods_AcDbArc.html) · [DXF INSERT](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-28FA4CFB-9D5E-4880-9F11-36C97578252F.htm)
 

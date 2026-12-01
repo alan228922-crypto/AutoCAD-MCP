@@ -1,6 +1,7 @@
 """ObjectARX Socket exchange and native drawing metadata validation."""
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,10 @@ spec.loader.exec_module(server)
 SOCKET = Path(f"/private/tmp/autocad-mcp-{os.getuid()}/native.sock")
 FRAME_LIMIT = 4096
 LIST_METHOD = "v2.list_entities"
+DETAIL_METHODS = {"get_entity": "v2.get_entity", "list_layers": "v2.list_layers"}
+LAYER_MASK, VERTEX_MASK = 32, 33
+BAD_REPLY = "BAD_NATIVE_RESPONSE"
+IDENTITY_FIELDS = {"source", "path", "drawing_id", "document_token", "revision"}
 HANDLE = r"[1-9A-F][0-9A-F]{0,15}"
 TOKEN = r"[0-9a-f]{32}"
 CURSOR = re.compile(
@@ -93,6 +98,8 @@ def exchange_native(request):
 def native(tool, arguments):
     if tool == "list_entities":
         return list_entities(arguments)
+    if tool in DETAIL_METHODS:
+        return read_details(tool, arguments)
     server.require(tool == "get_drawing_info", "NATIVE_METHOD_UNAVAILABLE",
                    "This ObjectARX version only supports live get_drawing_info.")
     request_id = uuid.uuid4().hex
@@ -132,16 +139,15 @@ def read_request(method, params):
     return request_id, data
 
 
-def parse_cursor(value, code):
+def parse_cursor(value, code, masks=range(32)):
     parsed = CURSOR.fullmatch(value) if isinstance(value, str) and len(value) <= 256 else None
-    server.require(parsed and int(parsed["mask"]) <= 31 and
+    server.require(parsed and int(parsed["mask"]) in masks and
                    int(parsed["revision"]) < 2**64 and int(parsed["expires"]) < 2**64,
-                   code, "Invalid live Model Space cursor.")
+                   code, "Invalid live cursor.")
     return parsed
 
 
-def list_entities(arguments):
-    previous = parse_cursor(arguments["cursor"], "INVALID_CURSOR") if "cursor" in arguments else None
+def require_capability(method):
     _, capabilities = read_request("v2.capabilities", {})
     methods = capabilities.get("methods")
     server.require(set(capabilities) == {"protocol", "max_frame_bytes", "methods"}
@@ -150,11 +156,16 @@ def list_entities(arguments):
                    and len(methods) == len(set(methods)),
                    "BAD_NATIVE_RESPONSE", "ObjectARX capability response is malformed.")
     server.require(capabilities["protocol"] == 2 and capabilities["max_frame_bytes"] == FRAME_LIMIT
-                   and LIST_METHOD in methods and "v2.capabilities" in methods,
-                   "NATIVE_METHOD_UNAVAILABLE", "ObjectARX does not support v2 live Model Space enumeration.")
+                   and method in methods and "v2.capabilities" in methods,
+                   "NATIVE_METHOD_UNAVAILABLE", f"ObjectARX does not support {method}.")
+
+
+def list_entities(arguments):
+    previous = parse_cursor(arguments["cursor"], "INVALID_CURSOR") if "cursor" in arguments else None
+    require_capability(LIST_METHOD)
     request_id, data = read_request(LIST_METHOD, arguments)
     validate_page(data, arguments, previous)
-    return data | {"request_id": request_id, "native_source": data["source"], "source": "autocad_live", "live": True}
+    return live_result(data, request_id)
 
 
 def matches(pattern, value):
@@ -201,3 +212,150 @@ def validate_page(data, arguments, previous):
                        and (position not in seen or (entities and position == entities[-1]["handle"]))
                        and (types or (entities and position == entities[-1]["handle"])),
                        error, "ObjectARX continuation does not advance this Model Space query.")
+
+
+def live_result(data, request_id):
+    return data | {"request_id": request_id, "native_source": data["source"], "source": "autocad_live", "live": True}
+
+
+def read_details(tool, arguments):
+    is_entity = tool == "get_entity"
+    mask = VERTEX_MASK if is_entity else LAYER_MASK
+    previous = parse_cursor(arguments["cursor"], "INVALID_CURSOR", (mask,)) if "cursor" in arguments else None
+    if previous and is_entity:
+        server.require(previous["owner"] == arguments["handle"], "INVALID_CURSOR",
+                       "The vertex cursor belongs to another entity.")
+    method = DETAIL_METHODS[tool]
+    require_capability(method)
+    request_id, data = read_request(method, arguments)
+    fields = {"entity", "model_owner_handle", "space"} if is_entity else {"layer_table_handle", "layers", "next_cursor"}
+    server.require(set(data) == IDENTITY_FIELDS | fields and data["source"] == "autocad_objectarx"
+                   and data["path"] == str(server.TARGET) and data["drawing_id"] == arguments["drawing_id"]
+                   and matches(TOKEN, data["document_token"])
+                   and type(data["revision"]) is int and 0 <= data["revision"] < 2**64,
+                   BAD_REPLY, "Native drawing identity is malformed.")
+    owner = arguments["handle"] if is_entity else data["layer_table_handle"]
+    server.require(matches(HANDLE, owner), BAD_REPLY, "Native cursor owner is malformed.")
+    if previous:
+        check_cursor_scope(previous, data, owner)
+    if is_entity:
+        validate_entity(data, arguments, previous)
+    else:
+        validate_layers(data, arguments, previous)
+    return live_result(data, request_id)
+
+
+def check_cursor_scope(cursor, data, owner):
+    server.require(cursor["document"] == data["document_token"] and cursor["revision"] == str(data["revision"])
+                   and cursor["owner"] == owner, BAD_REPLY, "Native continuation has a different identity.")
+
+
+def check_next(value, data, owner, mask, position, previous):
+    following = parse_cursor(value, BAD_REPLY, (mask,))
+    check_cursor_scope(following, data, owner)
+    server.require(int(following["position"], 16) == position
+                   and (not previous or previous["session"] == following["session"]),
+                   BAD_REPLY, "Native continuation has an invalid position or session.")
+
+
+def finite(value):
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max and math.isfinite(value)
+
+
+def vector(value, n):
+    return isinstance(value, list) and len(value) == n and all(finite(x) for x in value)
+
+
+def geometry_fields(geometry, vectors, numbers, extra=()):
+    return (set(geometry) == vectors.keys() | set(numbers) | set(extra)
+            and all(vector(geometry[key], size) for key, size in vectors.items())
+            and all(finite(geometry[key]) for key in numbers)
+            and math.isclose(math.hypot(*geometry["normal_wcs"]), 1, rel_tol=1e-8))
+
+
+def text_field(value):
+    return (isinstance(value, str) and 0 < len(value) <= 255
+            and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
+
+
+def validate_entity(data, args, previous):
+    entity = data["entity"]
+    owner = data["model_owner_handle"]
+    server.require(isinstance(entity, dict) and set(entity) == {
+        "handle", "owner_handle", "type", "layer", "geometry", "geometry_error"
+    } and data["space"] == "Model" and matches(HANDLE, owner) and entity["owner_handle"] == owner
+        and entity["handle"] == args["handle"] and matches(r"[A-Z][A-Z0-9_]{0,254}", entity["type"])
+        and text_field(entity["layer"]), BAD_REPLY, "Native entity identity is invalid.")
+    g, kind, error = entity["geometry"], entity["type"], entity["geometry_error"]
+    if g is None:
+        server.require(error == "UNSUPPORTED_ENTITY_TYPE" and not previous and "vertex_limit" not in args,
+                       BAD_REPLY, "Invalid unsupported entity response.")
+        return
+    server.require(error is None and isinstance(g, dict) and kind in server.LIVE_TYPES
+                   and (kind == "LWPOLYLINE" or (not previous and "vertex_limit" not in args)),
+                   BAD_REPLY, "Native entity geometry is malformed.")
+    if kind == "LWPOLYLINE":
+        validate_vertices(g, data, args, previous)
+        return
+    if kind == "LINE":
+        valid = geometry_fields(g, {"start_wcs":3, "end_wcs":3, "normal_wcs":3}, ("length", "thickness"))
+        valid = valid and math.isclose(g["length"], math.dist(g["start_wcs"], g["end_wcs"]), rel_tol=1e-9)
+    elif kind in {"CIRCLE", "ARC"}:
+        angles = ("start_rad_ocs", "end_rad_ocs", "sweep_rad") if kind == "ARC" else ()
+        valid = geometry_fields(g, {"center_wcs":3, "normal_wcs":3}, ("radius", "thickness", *angles))
+        valid = valid and g["radius"] > 0 and (not angles or 0 < g["sweep_rad"] <= math.tau + 1e-10)
+    else:
+        valid = geometry_fields(g, {"insertion_wcs":3, "normal_wcs":3, "scale_xyz":3}, ("rotation_rad_ocs",),
+                                ("block_name", "is_xref", "is_dynamic", "block_to_wcs"))
+        valid = (valid and text_field(g["block_name"]) and type(g["is_xref"]) is bool
+                 and type(g["is_dynamic"]) is bool and isinstance(g["block_to_wcs"], list)
+                 and len(g["block_to_wcs"]) == 4 and all(vector(row, 4) for row in g["block_to_wcs"]))
+    server.require(valid, BAD_REPLY, "Invalid native geometry.")
+
+
+def validate_vertices(g, data, args, previous):
+    offset = int(previous["position"], 16) if previous else 0
+    server.require(geometry_fields(g, {"normal_wcs":3}, ("elevation", "thickness"),
+                                  ("closed", "constant_width", "vertex_count", "vertex_offset", "vertices", "next_cursor"))
+                   and type(g["closed"]) is bool
+                   and (g["constant_width"] is None or (finite(g["constant_width"]) and g["constant_width"] >= 0))
+                   and type(g["vertex_count"]) is int and 0 <= g["vertex_count"] < 2**32
+                   and type(g["vertex_offset"]) is int and g["vertex_offset"] == offset
+                   and isinstance(g["vertices"], list) and len(g["vertices"]) <= args.get("vertex_limit", 20),
+                   BAD_REPLY, "Malformed polyline page header.")
+    end = offset + len(g["vertices"])
+    server.require(end <= g["vertex_count"] and (not previous or offset < end)
+                   and (end == g["vertex_count"] or end > offset)
+                   and (g["next_cursor"] is None) == (end == g["vertex_count"]),
+                   BAD_REPLY, "Invalid polyline page bounds.")
+    for vertex in g["vertices"]:
+        server.require(isinstance(vertex, dict) and set(vertex) == {"xy_ocs", "point_wcs", "bulge", "start_width", "end_width"}
+                       and vector(vertex["xy_ocs"], 2) and vector(vertex["point_wcs"], 3)
+                       and finite(vertex["bulge"]) and all(finite(vertex[k]) and vertex[k] >= 0
+                                                           for k in ("start_width", "end_width")),
+                       BAD_REPLY, "Invalid native polyline vertex.")
+    if g["next_cursor"] is not None:
+        check_next(g["next_cursor"], data, args["handle"], VERTEX_MASK, end, previous)
+
+
+def validate_layers(data, args, previous):
+    rows = data["layers"]
+    server.require(isinstance(rows, list) and len(rows) <= args["limit"] and (not previous or bool(rows)),
+                   BAD_REPLY, "Malformed layer page.")
+    flags = {"is_off", "is_frozen", "is_locked", "is_dependent"}
+    last = int(previous["position"], 16) if previous else 0
+    for row in rows:
+        server.require(isinstance(row, dict) and set(row) == flags | {
+            "handle", "name", "linetype", "color_aci", "true_color", "usable_for_write"
+        } and matches(HANDLE, row["handle"]) and int(row["handle"], 16) > last
+            and text_field(row["name"]) and text_field(row["linetype"])
+            and ((row["true_color"] is None and type(row["color_aci"]) is int and 0 <= row["color_aci"] <= 257)
+                 or (row["color_aci"] is None and isinstance(row["true_color"], list)
+                     and len(row["true_color"]) == 3 and all(type(x) is int and 0 <= x <= 255 for x in row["true_color"])))
+            and all(type(row[k]) is bool for k in flags | {"usable_for_write"})
+            and row["usable_for_write"] == (not any(row[k] for k in flags)),
+            BAD_REPLY, "Invalid, unordered, or duplicate layer record.")
+        last = int(row["handle"], 16)
+    if data["next_cursor"] is not None:
+        server.require(bool(rows), BAD_REPLY, "Layer cursor did not advance.")
+        check_next(data["next_cursor"], data, data["layer_table_handle"], LAYER_MASK, last, previous)

@@ -15,7 +15,10 @@ using DrawingReader = NSDictionary* (*)(void);
 using DrawingWriter = NSDictionary* (*)(NSString*, NSDictionary*);
 using DrawingLister = NSDictionary* (*)(NSString*, NSDictionary*);
 bool requestReady(const std::string& frame, bool endOfInput);
-std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list);
+std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
+                  DrawingLister entity = nullptr, DrawingLister layers = nullptr);
+inline constexpr unsigned kLayerCursor = 32;
+inline constexpr unsigned kVertexCursor = 33;
 
 struct LiveScope {
     NSString* document;
@@ -24,7 +27,7 @@ struct LiveScope {
     unsigned filter;
 };
 
-// The method, drawing ID and space are fixed to v2.list_entities/legacy/Model.
+// Filter values 0–31 are Model filters; 32 and 33 identify layer and vertex cursors.
 class LiveCursor {
 public:
     LiveCursor();
@@ -42,6 +45,11 @@ bool validHandle(id value);
 bool validEntityType(id value);
 bool validLayerName(id value);
 unsigned liveFilter(NSArray* types);
+NSMutableDictionary* liveIdentity(const LiveScope& scope);
+NSDictionary* detailPage(NSString* identifier, NSMutableDictionary* result, NSMutableDictionary* page,
+                         NSString* key, NSUInteger offset, NSUInteger count, NSUInteger limit,
+                         const std::function<NSDictionary*(NSUInteger)>& read,
+                         const std::function<NSString*(NSUInteger, NSDictionary*)>& next);
 NSDictionary* livePage(NSString* identifier, const LiveScope& scope, const LiveCursor& cursor,
                        uint64_t now, NSUInteger limit, std::chrono::steady_clock::time_point stopAt,
                        const std::function<bool()>& done, const std::function<NSDictionary*()>& read,
