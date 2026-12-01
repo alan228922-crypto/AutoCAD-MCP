@@ -77,3 +77,5 @@ P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4
 > 在既有驗收文件補最短基線記錄，整理 P1 非空 fixture 的條件：核准的 AC1032 私人獨立副本，含五種支援類型、陌生類型、中文層名與足夠圖元跨頁，有可核對的 Handle 清單及只讀來源 SHA。P1 暫時沿用固定路徑，列出由操作者在驗收窗口使用該副本的步驟。來源未取得則標明 P1-B 待辦。檢查 SDK 2027 的 iterator `seek`、`getAcDbObjectId`、application context 與 reactor 宣告，留下 P1 實機待驗的 context、latency 和游標失效問題。
 >
 > 保持 C++／Python 產品程式及正式設定原樣。不得建置或載入 Bundle、啟動 AutoCAD、進行 DWG 寫入、啟用寫入、重建 Audit、另開工作樹或封存大量檔案。回報基線、測試與缺口，停在 P0-B。
+
+- **`P2_B_LIVE_ACCEPTANCE_PASS`**。已驗證雙端核准、原生幾何與圖層、跨副本身份失效，以及 legacy 讀取相容。Xref-dependent=true 仍為離線覆蓋。 [P2-B 實機驗收](ACCEPTANCE.md#p2-b-核准副本與原生實機驗收)

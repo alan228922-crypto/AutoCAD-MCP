@@ -76,7 +76,7 @@ class V2Details(unittest.TestCase):
         for handle in ("0","zz","-1","0123456789abcdef0","A\n"):
             with self.subTest(handle=handle):
                 self.refused("INVALID_ARGUMENT",handle=handle)
-        self.refused("INVALID_ARGUMENT", drawing_id="other")
+        self.refused("INVALID_ARGUMENT", drawing_id="../other")
 
     def test_missing_erased_wrong_owner_and_unsupported(self):
         cases = {"missing": "ENTITY_NOT_FOUND", "erased": "ENTITY_NOT_FOUND",
@@ -251,8 +251,14 @@ void checkPages() {
     assert([oversize[@"error"] isEqual:@"ITEM_TOO_LARGE"]);
 }
 
-int main(int argc, const char**) {
+int main(int argc, const char** argv) {
     @autoreleasepool {
+        if (argc == 3) {
+            ApprovedDrawing approved;
+            NSString* error = verifyApproved(@(argv[1]), @(argv[2]), approved);
+            std::cout << (error ?: approved.generation).UTF8String;
+            return 0;
+        }
         if (argc > 1) { checkPages(); return 0; }
         std::string buffer((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         std::cout << reply(buffer, nullptr, nullptr, nullptr, detail, layers);
@@ -286,7 +292,7 @@ class P2NativeWire(unittest.TestCase):
             self.assertEqual(response["id"], REQUEST_ID)
             self.assertEqual(response["data"], {"handle":"A"} if size == FRAME_BYTES else {"error":"FRAME_TOO_LARGE"})
         for args in ({"handle":"0"}, {"handle":"G"}, {"handle":"a"}, {"vertex_limit":True},
-                     {"path":TARGET}, {"drawing_id":"other"}):
+                     {"path":TARGET}, {"drawing_id":"../other"}):
             self.assertEqual(self.invoke(frame(request | {"params": request["params"] | args}))["data"],
                              {"error":"INVALID_ARGUMENT"})
         self.assertEqual(self.invoke(frame(request | {"method":"v2.capabilities","params":{}}))["data"],CAPS)
@@ -294,6 +300,36 @@ class P2NativeWire(unittest.TestCase):
         self.assertEqual(self.invoke(frame(layers))["data"],{"limit":20})
         self.assertEqual(self.invoke(frame(layers | {"params": {"drawing_id":"legacy","limit":101}}))["data"],
                          {"error":"INVALID_ARGUMENT"})
+
+    def test_native_registry_matches_python_and_rejects_unsafe_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "drawings").mkdir(mode=0o700)
+            copy = root / "drawings" / "first.dwg"
+            copy.write_bytes(b"AC1032fixture")
+            copy.chmod(0o600)
+            stamp = transport.registry.inspect_copy(root, "first")
+            second = root / "drawings" / "x-2.dwg"
+            second.write_bytes(copy.read_bytes())
+            second.chmod(0o600)
+            catalogue = root / "approved-drawings.json"
+            catalogue.write_bytes(transport.registry.canonical([
+                {"drawing_id": path.stem, "device": str(path.stat().st_dev), "inode": str(path.stat().st_ino),
+                 "sha256": stamp.sha256, "writes_allowed": False} for path in (copy, second)
+            ]))
+            catalogue.chmod(0o600)
+            def check(drawing_id):
+                return subprocess.check_output([self.driver, root, drawing_id], text=True, timeout=5)
+            self.assertEqual(check("first"), transport.registry.snapshot(root).generation)
+            self.assertEqual(check("unknown"), "DRAWING_NOT_APPROVED")
+            copy.chmod(0o644)
+            self.assertEqual(check("first"), "UNSAFE_DRAWING_FILE")
+            copy.chmod(0o600)
+            copy.write_bytes(b"AC1032new drawing")
+            self.assertEqual(check("first"), "DRAWING_IDENTITY_CHANGED")
+            copy.unlink()
+            copy.symlink_to(second)
+            self.assertEqual(check("first"), "UNSAFE_DRAWING_FILE")
 
     def test_native_long_pages_unicode_budget_and_signed_identity(self):
         subprocess.run([self.driver, "pages"], check=True, timeout=5)

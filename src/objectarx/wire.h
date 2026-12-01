@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <sys/stat.h>
 
 namespace write_bridge {
 inline constexpr size_t kMaxFrame = 4096;
@@ -16,18 +17,34 @@ using DrawingWriter = NSDictionary* (*)(NSString*, NSDictionary*);
 using DrawingLister = NSDictionary* (*)(NSString*, NSDictionary*);
 bool requestReady(const std::string& frame, bool endOfInput);
 std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
-                  DrawingLister entity = nullptr, DrawingLister layers = nullptr);
+                  DrawingLister entity = nullptr, DrawingLister layers = nullptr,
+                  DrawingLister metadata = nullptr, DrawingLister approvals = nullptr);
 inline constexpr unsigned kLayerCursor = 32;
 inline constexpr unsigned kVertexCursor = 33;
+inline constexpr unsigned kRegistryCursor = 34;
+
+struct ApprovedDrawing {
+    NSString* path = nil;
+    NSString* generation = nil;
+    struct stat identity{};
+};
+
+bool validDrawingId(id value);
+bool sameApprovedFile(const struct stat& a, const struct stat& b);
+NSString* readRegistry(NSString* runtime, NSDictionary** entries, NSString** generation);
+NSString* verifyApproved(NSString* runtime, NSString* drawingId, ApprovedDrawing& result);
 
 struct LiveScope {
     NSString* document;
     uint64_t revision;
     NSString* owner;
     unsigned filter;
+    NSString* drawingId = @"legacy";
+    NSString* path = nil;
+    NSString* registryGeneration = nil;
 };
 
-// Filter values 0–31 are Model filters; 32 and 33 identify layer and vertex cursors.
+// Filter values 0–31 are Model filters; 32–34 identify layer, vertex and registry cursors.
 class LiveCursor {
 public:
     LiveCursor();

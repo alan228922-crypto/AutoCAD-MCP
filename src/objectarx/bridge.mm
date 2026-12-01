@@ -30,6 +30,7 @@
 #include <locale>
 #include <limits.h>
 #include <memory>
+#include <map>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -75,6 +76,23 @@ bool sameTarget(const struct stat& a, const struct stat& b) {
         a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec;
 }
 
+NSString* runtimePath() {
+    return [[NSString stringWithUTF8String:kTarget] stringByDeletingLastPathComponent];
+}
+
+NSString* registeredId(NSString* path) {
+    NSString* name = path.lastPathComponent;
+    NSString* drawingId = name.stringByDeletingPathExtension;
+    if (![name.pathExtension isEqual:@"dwg"] || !validDrawingId(drawingId)) return nil;
+    NSString* folder = [runtimePath() stringByAppendingPathComponent:@"drawings"];
+    return [path isEqual:[folder stringByAppendingPathComponent:name]] ? drawingId : nil;
+}
+
+bool sameApproval(const ApprovedDrawing& a, const ApprovedDrawing& b) {
+    return [a.path isEqual:b.path] && [a.generation isEqual:b.generation] &&
+        sameApprovedFile(a.identity, b.identity);
+}
+
 // Only the watched document/database identities persist. Iterators, IDs and opened objects stay in each page.
 class LiveDrawingState final : public AcApDocManagerReactor, public AcDbDatabaseReactor {
 public:
@@ -87,6 +105,8 @@ public:
         if (!NSThread.isMainThread || !detach()) return false;
         if (manager_) manager_->removeReactor(this);
         manager_ = nullptr;
+        pending_.clear();
+        approved_.clear();
         return true;
     }
 
@@ -115,8 +135,42 @@ public:
     NSString* token() const { return token_; }
     uint64_t revision() const { return revision_; }
 
+    void beginOpen(NSString* path) {
+        if (!onMainThread()) return;
+        NSString* drawingId = registeredId(path);
+        if (!drawingId) return;
+        const std::string key(path.UTF8String);
+        auto existing = pending_.find(key);
+        if (existing != pending_.end()) {
+            existing->second = ApprovedDrawing{};  // An ambiguous pair cannot establish provenance.
+            return;
+        }
+        ApprovedDrawing copy;
+        if (pending_.size() < 64 && !verifyApproved(runtimePath(), drawingId, copy)) pending_[key] = copy;
+    }
+
+    void endOpen(NSString* path, AcDbDatabase* db) {
+        if (!onMainThread() || !registeredId(path)) return;
+        auto pending = pending_.find(path.UTF8String);
+        if (pending == pending_.end()) return;
+        auto before = pending->second;
+        pending_.erase(pending);
+        if (!db) return;
+        approved_.erase(db);
+        ApprovedDrawing after;
+        if (before.path && approved_.size() < 64 && !verifyApproved(runtimePath(), registeredId(path), after) &&
+            sameApproval(before, after)) approved_[db] = after;
+    }
+
+    bool observedOpen(AcDbDatabase* db, const ApprovedDrawing& copy) const {
+        auto match = approved_.find(db);
+        return match != approved_.end() && sameApproval(match->second, copy);
+    }
+
     void save(AcDbDatabase* db, bool inProgress, bool completed) {
-        if (!onMainThread() || db != database_) return;
+        if (!onMainThread()) return;
+        if (inProgress) approved_.erase(db);
+        if (db != database_) return;
         saving_ = inProgress;
         if (completed && !identityLost_) hasIdentity_ = false;
         rotate();
@@ -129,6 +183,7 @@ public:
     void documentTitleUpdated(AcApDocument*) override { invalidate(); }
     void documentToBeDestroyed(AcApDocument* doc) override {
         if (!onMainThread()) return;
+        if (doc) approved_.erase(doc->database());
         if (doc == document_) detach();
         rotate();
     }
@@ -190,6 +245,8 @@ private:
         return true;
     }
 
+    std::map<std::string, ApprovedDrawing> pending_;
+    std::map<AcDbDatabase*, ApprovedDrawing> approved_;
     AcApDocManager* manager_ = nullptr;
     AcApDocument* document_ = nullptr;
     AcDbDatabase* database_ = nullptr;
@@ -218,7 +275,13 @@ NSDictionary* withLiveDrawing(NSString* identifier, NSDictionary* fields, LiveQu
     if (manager->curDocument() != document || !manager->isApplicationContext() ||
         !document->isQuiescent() || NSApp.modalWindow) return @{@"error": @"DRAWING_BUSY"};
 
-    NSString* target = [NSString stringWithUTF8String:kTarget];
+    NSString* drawingId = fields[@"drawing_id"];
+    const bool registered = ![drawingId isEqual:@"legacy"];
+    ApprovedDrawing copy;
+    if (registered) {
+        if (NSString* error = verifyApproved(runtimePath(), drawingId, copy)) return @{@"error": error};
+    }
+    NSString* target = registered ? copy.path : [NSString stringWithUTF8String:kTarget];
     auto* db = document->database();
     if (!db) return @{@"error": @"DRAWING_STATE_UNAVAILABLE"};
     const ACHAR* databasePath = nullptr;
@@ -227,17 +290,29 @@ NSDictionary* withLiveDrawing(NSString* identifier, NSDictionary* fields, LiveQu
         return @{@"error": fields[@"cursor"] ? @"CURSOR_STALE" : @"ACTIVE_DRAWING_MISMATCH"};
     }
     struct stat identity{};
-    if (!readTargetIdentity(identity)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+    if (registered) {
+        if (!liveDrawing.observedOpen(db, copy)) return @{@"error": @"DRAWING_OPEN_NOT_VERIFIED"};
+        identity = copy.identity;
+    } else if (!readTargetIdentity(identity)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
     if (NSString* error = liveDrawing.bind(document, db, identity)) return @{@"error": error};
+    id expected = fields[@"document_token"];
+    if (expected && ![expected isEqual:liveDrawing.token()]) return @{@"error": @"DOCUMENT_STALE"};
 
-    const LiveScope scope{liveDrawing.token(), liveDrawing.revision(), nil, 0};
+    const LiveScope scope{liveDrawing.token(), liveDrawing.revision(), nil, 0, drawingId, target, copy.generation};
     const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
         started.time_since_epoch()).count());
     auto* result = query(identifier, fields, db, scope, now, started);
     struct stat after{};
     if (!liveDrawing.unchanged(scope) || manager->mdiActiveDocument() != document ||
-        manager->curDocument() != document) return @{@"error": @"CURSOR_STALE"};
-    if (!readTargetIdentity(after) || !sameTarget(identity, after)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
+        manager->curDocument() != document || document->database() != db ||
+        ![fromAcad(document->fileName()) isEqual:target] ||
+        db->getFilename(databasePath) != Acad::eOk || ![fromAcad(databasePath) isEqual:target])
+        return @{@"error": @"CURSOR_STALE"};
+    if (registered) {
+        ApprovedDrawing checked;
+        if (verifyApproved(runtimePath(), drawingId, checked) || !sameApproval(copy, checked))
+            return @{@"error": @"DRAWING_IDENTITY_CHANGED"};
+    } else if (!readTargetIdentity(after) || !sameTarget(identity, after)) return @{@"error": @"UNSAFE_DRAWING_FILE"};
     return result;
 }
 
@@ -275,7 +350,9 @@ NSDictionary* listModel(NSString* identifier, NSDictionary* fields, AcDbDatabase
     const AcDbObjectId modelId = model->objectId();
     NSString* owner = handleFor(modelId).uppercaseString;
     if (!validHandle(owner) || !liveCursor) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
-    const LiveScope scope{drawing.document, drawing.revision, owner, liveFilter(fields[@"types"])};
+    LiveScope scope = drawing;
+    scope.owner = owner;
+    scope.filter = liveFilter(fields[@"types"]);
 
     AcDbBlockTableRecordIterator* rawIterator = nullptr;
     if (model->newIterator(rawIterator) != Acad::eOk || !rawIterator) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
@@ -401,7 +478,9 @@ NSDictionary* entityDetails(NSString* identifier, NSDictionary* fields, AcDbData
     table.reset();
     NSString* owner = handleFor(model).uppercaseString;
     if (!validHandle(owner) || !liveCursor) return @{@"error":@"MODEL_SPACE_UNAVAILABLE"};
-    const LiveScope vertexScope{scope.document, scope.revision, fields[@"handle"], kVertexCursor};
+    LiveScope vertexScope = scope;
+    vertexScope.owner = fields[@"handle"];
+    vertexScope.filter = kVertexCursor;
     uint64_t offset = 0;
     if (id token = fields[@"cursor"]) {
         NSString* position = nil;
@@ -490,7 +569,9 @@ NSDictionary* layerDetails(NSString* identifier, NSDictionary* fields, AcDbDatab
     std::unique_ptr<AcDbLayerTable, CloseAcadObject<AcDbLayerTable>> table(raw);
     NSString* handle = handleFor(table->objectId()).uppercaseString;
     if (!validHandle(handle) || !liveCursor) return @{@"error":@"LAYER_TABLE_UNAVAILABLE"};
-    const LiveScope scope{drawing.document, drawing.revision, handle, kLayerCursor};
+    LiveScope scope = drawing;
+    scope.owner = handle;
+    scope.filter = kLayerCursor;
     NSString* position = nil;
     if (id token = fields[@"cursor"]) {
         if (NSString* error = liveCursor->resume(token, scope, now, &position)) return @{@"error":error};
@@ -547,6 +628,75 @@ NSDictionary* getEntity(NSString* id, NSDictionary* fields) {
 
 NSDictionary* listLayers(NSString* id, NSDictionary* fields) {
     return withLiveDrawing(id, fields, layerDetails);
+}
+
+NSDictionary* drawingMetadata(NSString*, NSDictionary*, AcDbDatabase* db, const LiveScope& scope, uint64_t,
+                              Clock::time_point) {
+    AcDbBlockTable* raw = nullptr;
+    if (db->getBlockTable(raw, AcDb::kForRead) != Acad::eOk || !raw)
+        return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    std::unique_ptr<AcDbBlockTable, CloseAcadObject<AcDbBlockTable>> table(raw);
+    AcDbObjectId modelId;
+    if (table->getAt(ACDB_MODEL_SPACE, modelId) != Acad::eOk)
+        return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+    NSString* owner = handleFor(modelId).uppercaseString;
+    if (!validHandle(owner)) return @{@"error": @"MODEL_SPACE_UNAVAILABLE"};
+
+    resbuf tab{}, dbmod{};
+    if (acedGetVar(L"CTAB", &tab) != RTNORM || tab.restype != RTSTR)
+        return @{@"error": @"LAYOUT_UNAVAILABLE"};
+    NSString* layout = fromAcad(tab.resval.rstring);
+    if (tab.resval.rstring) acdbFree(tab.resval.rstring);
+    if (!layout.length) return @{@"error": @"LAYOUT_UNAVAILABLE"};
+    if (acedGetVar(L"DBMOD", &dbmod) != RTNORM || dbmod.restype != RTSHORT)
+        return @{@"error": @"DRAWING_STATE_UNAVAILABLE"};
+    auto* document = acDocManager->curDocument();
+    if (!document || document->database() != db) return @{@"error": @"DRAWING_STATE_UNAVAILABLE"};
+
+    NSMutableDictionary* result = liveIdentity(scope);
+    [result addEntriesFromDictionary:@{@"name": scope.path.lastPathComponent, @"layout": layout,
+        @"active_layout": layout, @"model_owner_handle": owner, @"insunits": @(static_cast<int>(db->insunits())),
+        @"writable": @(!document->isReadOnly()), @"dbmod": @(dbmod.resval.rint)}];
+    return result;
+}
+
+NSDictionary* scopedMetadata(NSString* id, NSDictionary* fields) {
+    return withLiveDrawing(id, fields, drawingMetadata);
+}
+
+NSDictionary* listApprovals(NSString* identifier, NSDictionary* fields) {
+    NSDictionary* entries = nil;
+    NSString* generation = nil;
+    if (NSString* error = readRegistry(runtimePath(), &entries, &generation)) return @{@"error": error};
+    if (!liveCursor) return @{@"error": @"DRAWING_STATE_UNAVAILABLE"};
+    const LiveScope scope{generation, 0, @"1", kRegistryCursor};
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        Clock::now().time_since_epoch()).count());
+    NSArray* keys = [entries.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString* a, NSString* b) {
+        return [a compare:b options:NSLiteralSearch];
+    }];
+    NSUInteger offset = 0;
+    if (fields[@"cursor"]) {
+        NSString* position = nil;
+        if (NSString* error = liveCursor->resume(fields[@"cursor"], scope, now, &position))
+            return @{@"error": error};
+        const auto index = std::strtoull(position.UTF8String, nullptr, 16);
+        if (index >= keys.count) return @{@"error": @"INVALID_CURSOR"};
+        offset = static_cast<NSUInteger>(index);
+    }
+    NSMutableDictionary* result = [@{@"registry_generation": generation} mutableCopy];
+    auto* page = detailPage(identifier, result, result, @"drawings", offset, keys.count,
+        [fields[@"limit"] unsignedIntegerValue], [&](NSUInteger i) -> NSDictionary* {
+            NSString* key = keys[i];
+            return @{@"drawing_id": key, @"name": [key stringByAppendingString:@".dwg"],
+                     @"writes_allowed": @NO, @"status": @"registered"};
+        }, [&](NSUInteger i, NSDictionary*) {
+            return liveCursor->make(scope, [NSString stringWithFormat:@"%lX", i + 1], now);
+        });
+    NSString* after = nil;
+    if (readRegistry(runtimePath(), &entries, &after) || ![generation isEqual:after])
+        return @{@"error": @"CURSOR_STALE"};
+    return page;
 }
 
 NSDictionary* readDrawing() {
@@ -951,7 +1101,7 @@ private:
                 char trailing;
                 if (recv(client_, &trailing, 1, MSG_PEEK) > 0) input_.push_back(trailing);
             }
-            output_ = reply(input_, readDrawing, drawLine, listDrawing, getEntity, listLayers);
+            output_ = reply(input_, readDrawing, drawLine, listDrawing, getEntity, listLayers, scopedMetadata, listApprovals);
             if (output_.empty() || output_.size() > kMaxFrame) {
                 closeClient();
                 return;
@@ -981,6 +1131,8 @@ private:
 
 class SaveObserver final : public AcEditorReactor {
 public:
+    void beginDwgOpen(const ACHAR* path) override { liveDrawing.beginOpen(fromAcad(path)); }
+    void endDwgOpen(const ACHAR* path, AcDbDatabase* db) override { liveDrawing.endOpen(fromAcad(path), db); }
     void beginSave(AcDbDatabase* db, const ACHAR*) override {
         liveDrawing.save(db, true, false);
         note(db, @"beginSave");

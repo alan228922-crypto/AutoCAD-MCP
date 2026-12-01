@@ -86,3 +86,13 @@ P1-B 仍須核對 AutoCAD APPLOAD、Codex 全鏈、空白及非空白 DWG、實�
 Xcode 16.3／ObjectARX for Mac 2027／C++17 x86_64 Release 編譯通過。候選位於 `build/p2-a/products/Release/WriteMVPBridge.bundle`，ad-hoc 簽章通過 `codesign --verify --strict`，執行檔 SHA-256 `746244af126403e4afe183d3d835870101e246569efd0a32fd20fba8e060ff15`。編譯保留七項 Autodesk SDK header 大小寫警告與兩項既有 C++ 字元轉換棄用警告。v1 與 P1 候選 Bundle 的 SHA-256 維持原值。
 
 P2-B 待實機比對五種幾何、長折線、Paper／巢狀／擦除 Handle、依賴圖層及中英名稱、同 Handle 跨圖紙、模態拒絕與圖層快取冷啟耗時。
+
+## P2-B 核准副本與原生實機驗收
+
+2026-12-01，`P2_B_LIVE_ACCEPTANCE_PASS`。Xcode 16.3 與 ObjectARX for Mac 2027 的獨立 x86_64 Release 建置、ad-hoc 簽章驗證與 51 項離線測試全數通過。Bundle 位於 `build/p2-b/products/Release/WriteMVPBridge.bundle`，執行檔 SHA-256 為 `ee8a7e9fea750f510349498251c3efc9fc53b385349eaeee16e44339dd96c536`。
+
+- 官方 VS Code Codex Extension 透過 Python MCP 與 Unix Socket 讀取 AutoCAD 2027。核准清單兩頁各取一筆。A、B 為獨立 0600 副本，SHA-256 同為 `8b1bfece54a61fef94d125599d0b037f5d59bbf5418e4472305378277d829a9f`，inode 不同。兩者的 LINE Handle 均為 `37`、Model Owner 為 `17`，文件 token 不同。跨副本的舊游標與 token 分別得到 `CURSOR_STALE` 與 `DOCUMENT_STALE`，錯誤 active 文件得到 `ACTIVE_DRAWING_MISMATCH`。鍵盤切回、關閉重開與新 Native Session 均已驗證失效及恢復讀取。
+- 與保存後的 P1-B DXF 逐項核對 A 的 LINE `37`、LWPOLYLINE `AF`、CIRCLE `B9`、ARC `C1`、INSERT `C7`。比對涵蓋 Handle、Owner、圖層、座標、法向、長度、半徑、角度、頂點及 4×4 變換。TEXT `CF` 回摘要與 `UNSUPPORTED_ENTITY_TYPE`。五層分三頁，中文圖層、Handle、旗標、ACI、線型均符合 DXF，回應為 893、907、903 bytes。
+- 以唯讀原生輔助探針比對獨立派生 DXF 的 350°→10° ARC、傾斜法向、折線高程與非零 bulge，以及帶旋轉、縮放與非零基點的 INSERT 變換。518 層分 29 頁，核對中文、鎖定、凍結、關閉及 RGB，無漏無重。五層與 518 層首次原生 request/reply 分別約 100 ms、101 ms，包含 Socket 和主執行緒排程。Xref-dependent=true 僅有離線覆蓋。
+- 原生負向檢查涵蓋未登錄 ID、額外路徑欄位、未見核准後開啟事件、符號連結、hard link、不安全權限、錯誤檔頭、SHA 變更、同 SHA 原子替換、另存後路徑變更、Paper Space／巢狀 Owner、缺失 Handle、無效或過期游標、4097-byte 請求。舊 Bundle 能力缺失由離線契約測試核對。等待 LINE 首點回 `DRAWING_BUSY`；Save As 模態等待約 5 秒後逾時。一次 AX 點選圖紙頁籤後連線逾時；正常恢復焦點後可再讀取，改用原生文件切換快捷鍵完成切回測試。SDK 讀取沿用主執行緒、Application Context 和唯讀物件生命週期。
+- 以官方 Extension 確認 `legacy` 原始固定副本仍回原生空白 Model Space。AutoCAD 正常退出，驗收 VS Code 視窗已關閉、唯讀隔離設定已停用、Socket 已移除。P1-B 來源、參考 DXF、A/B 和固定 runtime 的 SHA 均維持基準。派生登錄已撤銷，兩份主要核准副本留在私人 runtime。

@@ -15,6 +15,13 @@ ROOT = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("frozen_autocad_mcp", ROOT / "server.py")
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
+spec = importlib.util.spec_from_file_location("autocad_drawing_registry", ROOT / "drawing_registry.py")
+registry = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(registry)
+RUNTIME = server.RUNTIME
+META_METHODS = {"get_drawing_info": "v2.get_drawing_info", "select_drawing": "v2.select_drawing"}
+REGISTRY_METHOD = "v2.list_approved_drawings"
+REGISTRY_MASK = 34
 SOCKET = Path(f"/private/tmp/autocad-mcp-{os.getuid()}/native.sock")
 FRAME_LIMIT = 4096
 LIST_METHOD = "v2.list_entities"
@@ -96,6 +103,17 @@ def exchange_native(request):
 
 
 def native(tool, arguments):
+    try:
+        return dispatch(tool, arguments)
+    except registry.RegistryError as exc:
+        raise server.Refused(exc.code, str(exc)) from exc
+
+
+def dispatch(tool, arguments):
+    if tool == "list_approved_drawings":
+        return list_approved(arguments)
+    if tool in META_METHODS and "drawing_id" in arguments:
+        return read_metadata(tool, arguments)
     if tool == "list_entities":
         return list_entities(arguments)
     if tool in DETAIL_METHODS:
@@ -147,7 +165,7 @@ def parse_cursor(value, code, masks=range(32)):
     return parsed
 
 
-def require_capability(method):
+def require_capability(method, drawing_id="legacy"):
     _, capabilities = read_request("v2.capabilities", {})
     methods = capabilities.get("methods")
     server.require(set(capabilities) == {"protocol", "max_frame_bytes", "methods"}
@@ -156,14 +174,89 @@ def require_capability(method):
                    and len(methods) == len(set(methods)),
                    "BAD_NATIVE_RESPONSE", "ObjectARX capability response is malformed.")
     server.require(capabilities["protocol"] == 2 and capabilities["max_frame_bytes"] == FRAME_LIMIT
-                   and method in methods and "v2.capabilities" in methods,
+                   and method in methods and "v2.capabilities" in methods
+                   and (drawing_id == "legacy" or META_METHODS["select_drawing"] in methods),
                    "NATIVE_METHOD_UNAVAILABLE", f"ObjectARX does not support {method}.")
+
+
+def drawing_path(drawing_id):
+    return server.TARGET if drawing_id == "legacy" else RUNTIME / registry.DRAWINGS_NAME / (drawing_id + ".dwg")
+
+
+def scoped_request(method, fields):
+    drawing_id = fields["drawing_id"]
+    registered = drawing_id != "legacy"
+    if registered:
+        current = registry.snapshot(RUNTIME)
+        before = registry.verify(RUNTIME, current, drawing_id)
+    request_id, data = read_request(method, fields)
+    if registered:
+        after = registry.snapshot(RUNTIME)
+        server.require(current == after and before == registry.verify(RUNTIME, after, drawing_id),
+                       "DRAWING_IDENTITY_CHANGED", "The drawing or its approval changed during the request.")
+        server.require(data.get("registry_generation") == current.generation, BAD_REPLY,
+                       "Native approval generation differs.")
+    if "document_token" in fields:
+        server.require(data.get("document_token") == fields["document_token"], BAD_REPLY,
+                       "Native document token differs.")
+    return request_id, data
+
+
+def read_metadata(tool, fields):
+    drawing_id = fields["drawing_id"]
+    server.require(tool != "select_drawing" or drawing_id != "legacy", "DRAWING_NOT_APPROVED",
+                   "Select an operator-registered drawing ID.")
+    method = META_METHODS[tool]
+    require_capability(method)
+    request_id, data = scoped_request(method, fields)
+    extra = {"registry_generation"} if drawing_id != "legacy" else set()
+    path = drawing_path(drawing_id)
+    server.require(set(data) == IDENTITY_FIELDS | extra | {"name", "layout", "active_layout", "model_owner_handle",
+                                                          "insunits", "writable", "dbmod"}
+                   and data["drawing_id"] == drawing_id and data["path"] == str(path) and data["name"] == path.name
+                   and data["source"] == "autocad_objectarx" and matches(TOKEN, data["document_token"])
+                   and matches(HANDLE, data["model_owner_handle"])
+                   and text_field(data["active_layout"]) and data["layout"] == data["active_layout"]
+                   and type(data["revision"]) is int and 0 <= data["revision"] < 2**64
+                   and all(type(data[key]) is int and data[key] >= 0 for key in ("insunits", "dbmod"))
+                   and type(data["writable"]) is bool, BAD_REPLY, "Native drawing metadata is malformed.")
+    return live_result(data, request_id)
+
+
+def list_approved(fields):
+    previous = parse_cursor(fields["cursor"], "INVALID_CURSOR", (REGISTRY_MASK,)) if "cursor" in fields else None
+    require_capability(REGISTRY_METHOD)
+    current = registry.snapshot(RUNTIME)
+    request_id, data = read_request(REGISTRY_METHOD, fields)
+    server.require(current == registry.snapshot(RUNTIME), "CURSOR_STALE", "Approval catalogue changed.")
+    server.require(set(data) == {"drawings", "registry_generation", "next_cursor"}
+                   and data["registry_generation"] == current.generation and isinstance(data["drawings"], list),
+                   BAD_REPLY, "Native approval catalogue is malformed.")
+    start = int(previous["position"], 16) if previous else 0
+    keys = sorted(current.entries)
+    rows = data["drawings"]
+    end = start + len(rows)
+    server.require(start <= len(keys) and end <= len(keys) and len(rows) <= fields["limit"]
+                   and (end == len(keys) or rows)
+                   and rows == [{"drawing_id": k, "name": k + ".dwg", "writes_allowed": False,
+                                 "status": "registered"} for k in keys[start:end]]
+                   and all(row["writes_allowed"] is False for row in rows),
+                   BAD_REPLY, "Native approval catalogue rows differ.")
+    if end < len(keys):
+        following = parse_cursor(data["next_cursor"], BAD_REPLY, (REGISTRY_MASK,))
+        server.require(following["document"] == current.generation and following["revision"] == "0"
+                       and following["owner"] == "1" and int(following["position"], 16) == end
+                       and (not previous or previous["session"] == following["session"]),
+                       BAD_REPLY, "Native catalogue continuation is malformed.")
+    else:
+        server.require(data["next_cursor"] is None, BAD_REPLY, "Unexpected catalogue continuation.")
+    return data | {"request_id": request_id}
 
 
 def list_entities(arguments):
     previous = parse_cursor(arguments["cursor"], "INVALID_CURSOR") if "cursor" in arguments else None
-    require_capability(LIST_METHOD)
-    request_id, data = read_request(LIST_METHOD, arguments)
+    require_capability(LIST_METHOD, arguments["drawing_id"])
+    request_id, data = scoped_request(LIST_METHOD, arguments)
     validate_page(data, arguments, previous)
     return live_result(data, request_id)
 
@@ -176,8 +269,10 @@ def validate_page(data, arguments, previous):
     fields = {"source", "path", "drawing_id", "document_token", "revision", "space",
               "model_owner_handle", "entities", "next_cursor"}
     error = "BAD_NATIVE_RESPONSE"
+    if arguments["drawing_id"] != "legacy":
+        fields.add("registry_generation")
     server.require(set(data) == fields and data["source"] == "autocad_objectarx"
-                   and data["path"] == str(server.TARGET) and data["drawing_id"] == arguments["drawing_id"]
+                   and data["path"] == str(drawing_path(arguments["drawing_id"])) and data["drawing_id"] == arguments["drawing_id"]
                    and data["space"] == "Model" and matches(TOKEN, data["document_token"])
                    and type(data["revision"]) is int and 0 <= data["revision"] < 2**64
                    and matches(HANDLE, data["model_owner_handle"]) and isinstance(data["entities"], list)
@@ -226,11 +321,13 @@ def read_details(tool, arguments):
         server.require(previous["owner"] == arguments["handle"], "INVALID_CURSOR",
                        "The vertex cursor belongs to another entity.")
     method = DETAIL_METHODS[tool]
-    require_capability(method)
-    request_id, data = read_request(method, arguments)
+    require_capability(method, arguments["drawing_id"])
+    request_id, data = scoped_request(method, arguments)
     fields = {"entity", "model_owner_handle", "space"} if is_entity else {"layer_table_handle", "layers", "next_cursor"}
+    if arguments["drawing_id"] != "legacy":
+        fields.add("registry_generation")
     server.require(set(data) == IDENTITY_FIELDS | fields and data["source"] == "autocad_objectarx"
-                   and data["path"] == str(server.TARGET) and data["drawing_id"] == arguments["drawing_id"]
+                   and data["path"] == str(drawing_path(arguments["drawing_id"])) and data["drawing_id"] == arguments["drawing_id"]
                    and matches(TOKEN, data["document_token"])
                    and type(data["revision"]) is int and 0 <= data["revision"] < 2**64,
                    BAD_REPLY, "Native drawing identity is malformed.")

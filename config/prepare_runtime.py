@@ -1,7 +1,11 @@
-"""Prepare the fixed owner-only runtime and make the example copy once."""
+"""Prepare the private runtime, or register and revoke read-only DWG copies."""
 
+import argparse
+import fcntl
 import hashlib
 import os
+import runpy
+import secrets
 from pathlib import Path
 import stat
 
@@ -31,15 +35,74 @@ def create_once(path, payload):
     return True
 
 
+def edit_registry(runtime, register, revoke):
+    rules = runpy.run_path(str(ROOT / "src/mcp/drawing_registry.py"))
+    error_type = rules["RegistryError"]
+    drawing_id = register[0] if register else revoke
+    if not rules["valid_id"](drawing_id):
+        raise SystemExit("Use an approved ID of 1–48 lowercase ASCII letters, digits or hyphens.")
+    try:
+        with rules["private_root"](runtime) as directory:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            try:
+                entries = rules["snapshot"](runtime).entries
+            except error_type as exc:
+                if exc.code != "REGISTRY_UNAVAILABLE":
+                    raise
+                entries = {}
+            if register:
+                copy = rules["inspect_copy"](runtime, drawing_id)
+                if register[1] != copy.sha256:
+                    raise SystemExit("The copy does not match the operator-supplied lowercase SHA-256.")
+                device, inode, *_ = copy.identity
+                if any((row["device"], row["inode"]) == (str(device), str(inode))
+                       for key, row in entries.items() if key != drawing_id):
+                    raise SystemExit("Another ID already uses this file identity.")
+                entries[drawing_id] = {"drawing_id": drawing_id, "device": str(device), "inode": str(inode),
+                                       "sha256": copy.sha256, "writes_allowed": False}
+                if len(entries) > 64:
+                    raise SystemExit("The drawing registry is limited to 64 copies.")
+            elif entries.pop(drawing_id, None) is None:
+                raise SystemExit("The drawing ID is not registered.")
+            stage = ".drawing-registry-" + secrets.token_hex(16)
+            fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(rules["canonical"](entries.values()))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if register and copy != rules["inspect_copy"](runtime, drawing_id):
+                    raise SystemExit("The copy changed during registration.")
+                os.replace(stage, rules["REGISTRY_NAME"], src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                try:
+                    os.unlink(stage, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+    except (error_type, OSError) as exc:
+        raise SystemExit(f"Registry unchanged: {exc}") from exc
+    print(f"{'Registered read-only' if register else 'Revoked'}: {drawing_id}")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    changes = parser.add_mutually_exclusive_group()
+    changes.add_argument("--register", nargs=2, metavar=("DRAWING_ID", "SHA256"))
+    changes.add_argument("--revoke", metavar="DRAWING_ID")
+    args = parser.parse_args()
+
     if ROOT != DEPLOYMENT_ROOT:
         raise SystemExit(f"The supplied Bridge targets {DEPLOYMENT_ROOT}.")
+    runtime = ROOT / "runtime"
+    private_dir(runtime)
+    if args.register or args.revoke:
+        edit_registry(runtime, args.register, args.revoke)
+        return
+    private_dir(runtime / "drawings")
     template = (ROOT / "examples/Line_Template.dwg").read_bytes()
     if not template.startswith(b"AC1032") or hashlib.sha256(template).hexdigest() != TEMPLATE_SHA256:
         raise SystemExit("The fixed DWG template does not match its approved digest.")
-    runtime = ROOT / "runtime"
     endpoint = Path(f"/private/tmp/autocad-mcp-{os.getuid()}")
-    private_dir(runtime)
     private_dir(endpoint)
     target = runtime / "Approved_Line.dwg"
     created = create_once(target, template)

@@ -64,3 +64,15 @@ python3.13 -m venv .venv
 ## 正常退出
 
 關閉測試圖紙並正常退出測試 AutoCAD。停用隔離設定及其 MCP 程序，確認該次 Socket 消失。保留有價值的執行期證據於專案外的獨立封存位置。
+
+
+## 操作者登錄唯讀 DWG 副本
+
+執行 `.venv/bin/python -I -B config/prepare_runtime.py` 準備私人目錄。操作者把經確認的獨立副本置於 `runtime/drawings/<drawing_id>.dwg`，設為 0600，從可信來源核對 SHA-256。登錄與撤銷分別執行：
+
+```sh
+.venv/bin/python -I -B config/prepare_runtime.py --register <drawing_id> <sha256>
+.venv/bin/python -I -B config/prepare_runtime.py --revoke <drawing_id>
+```
+
+先載入 Bridge，再由操作者在 AutoCAD 手動開啟該副本並設為 active，建議以 AutoCAD 的唯讀模式開啟。以 `list_approved_drawings` 查目錄，再用 `select_drawing` 取得圖紙身份。每次傳入明確 `drawing_id`，可同時帶回 `document_token` 驗證文件世代。目錄更新或磁碟檔替換後應重跑核准流程並重開圖紙。P2 隔離期間一律以唯讀啟動，結束時關閉驗收圖紙並退出 AutoCAD。

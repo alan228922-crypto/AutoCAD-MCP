@@ -1,5 +1,10 @@
 #include "wire.h"
 #import <CommonCrypto/CommonHMAC.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <unistd.h>
 #include <charconv>
 #include <cstring>
 
@@ -38,23 +43,29 @@ bool validLimit(id limit) {
         !CFNumberIsFloatType((__bridge CFNumberRef)limit) && [limit longLongValue] >= 1 && [limit longLongValue] <= 100;
 }
 
+bool validScopeFields(NSDictionary* fields, bool legacyAllowed = true) {
+    id drawing = fields[@"drawing_id"];
+    return (validDrawingId(drawing) || (legacyAllowed && [drawing isEqual:@"legacy"])) &&
+        (!fields[@"document_token"] || validId(fields[@"document_token"]));
+}
+
 bool validLiveFields(NSDictionary* fields) {
-    if (![fields[@"drawing_id"] isEqual:@"legacy"] || !validLimit(fields[@"limit"])) return false;
+    if (!validScopeFields(fields) || !validLimit(fields[@"limit"])) return false;
     id types = fields[@"types"];
     if (types) {
         if (![types isKindOfClass:NSArray.class] || [types count] < 1 || [types count] > 5) return false;
         NSSet* unique = [NSSet setWithArray:types];
         if (unique.count != [types count] || ![unique isSubsetOfSet:[NSSet setWithArray:supportedTypes()]]) return false;
     }
-    return fields.count == 2 + (types != nil) + (fields[@"cursor"] != nil);
+    return fields.count == 2 + (types != nil) + (fields[@"cursor"] != nil) + (fields[@"document_token"] != nil);
 }
 
 bool validDetailFields(NSDictionary* fields, bool entity) {
-    if (![fields[@"drawing_id"] isEqual:@"legacy"]) return false;
+    if (!validScopeFields(fields)) return false;
     id limit = fields[entity ? @"vertex_limit" : @"limit"];
     if ((!entity || limit) && !validLimit(limit)) return false;
     if (entity && !validHandle(fields[@"handle"])) return false;
-    return fields.count == 1 + entity + (limit != nil) + (fields[@"cursor"] != nil);
+    return fields.count == 1 + entity + (limit != nil) + (fields[@"cursor"] != nil) + (fields[@"document_token"] != nil);
 }
 
 bool exactPoint(id p, double x) {
@@ -157,7 +168,7 @@ NSString* LiveCursor::resume(NSString* token, const LiveScope& scope, uint64_t n
     NSArray<NSString*>* parts = [token componentsSeparatedByString:@"."];
     uint64_t revision, expires, filter;
     if (parts.count != 8 || !validId(parts[0]) || !validId(parts[1]) || !decimal(parts[2], revision) ||
-        !decimal(parts[3], expires) || expires == 0 || !decimal(parts[4], filter) || filter > kVertexCursor ||
+        !decimal(parts[3], expires) || expires == 0 || !decimal(parts[4], filter) || filter > kRegistryCursor ||
         !validHandle(parts[5]) || !validHandle(parts[6]) || parts[7].length != 64 ||
         !validId([parts[7] substringToIndex:32]) || !validId([parts[7] substringFromIndex:32])) {
         return @"INVALID_CURSOR";
@@ -178,9 +189,11 @@ NSString* LiveCursor::resume(NSString* token, const LiveScope& scope, uint64_t n
 }
 
 NSMutableDictionary* liveIdentity(const LiveScope& scope) {
-    return [@{@"source": @"autocad_objectarx", @"drawing_id": @"legacy",
-              @"path": [NSString stringWithUTF8String:kTarget], @"document_token": scope.document,
-              @"revision": @(scope.revision)} mutableCopy];
+    NSMutableDictionary* identity = [@{@"source": @"autocad_objectarx", @"drawing_id": scope.drawingId,
+        @"path": scope.path ?: [NSString stringWithUTF8String:kTarget], @"document_token": scope.document,
+        @"revision": @(scope.revision)} mutableCopy];
+    if (scope.registryGeneration) identity[@"registry_generation"] = scope.registryGeneration;
+    return identity;
 }
 
 NSDictionary* detailPage(NSString* identifier, NSMutableDictionary* result, NSMutableDictionary* page,
@@ -213,10 +226,9 @@ NSDictionary* livePage(NSString* identifier, const LiveScope& scope, const LiveC
                        const std::function<bool()>& done, const std::function<NSDictionary*()>& read,
                        const std::function<void()>& step) {
     NSMutableArray* rows = [NSMutableArray array];
-    NSMutableDictionary* result = [@{@"source": @"autocad_objectarx", @"drawing_id": @"legacy",
-        @"path": [NSString stringWithUTF8String:kTarget], @"space": @"Model", @"document_token": scope.document,
-        @"revision": @(scope.revision), @"model_owner_handle": scope.owner,
-        @"entities": rows, @"next_cursor": NSNull.null} mutableCopy];
+    NSMutableDictionary* result = liveIdentity(scope);
+    [result addEntriesFromDictionary:@{@"space": @"Model", @"model_owner_handle": scope.owner,
+        @"entities": rows, @"next_cursor": NSNull.null}];
     NSArray* supported = supportedTypes();
     for (unsigned scanned = 0; !done() && scanned < 256 && rows.count < limit &&
          (scanned == 0 || std::chrono::steady_clock::now() < stopAt); ++scanned) {
@@ -253,7 +265,7 @@ bool requestReady(const std::string& frame, bool endOfInput) {
 }
 
 std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
-                  DrawingLister entity, DrawingLister layers) {
+                  DrawingLister entity, DrawingLister layers, DrawingLister metadata, DrawingLister approvals) {
     @autoreleasepool {
         const bool oversized = frame.size() > kMaxFrame;
         NSString* frameError = oversized ? @"FRAME_TOO_LARGE" : @"INVALID_FRAME";
@@ -283,16 +295,36 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
             NSMutableArray* methods = [@[@"v2.capabilities", @"v2.list_entities"] mutableCopy];
             if (entity) [methods addObject:@"v2.get_entity"];
             if (layers) [methods addObject:@"v2.list_layers"];
+            if (metadata) [methods addObjectsFromArray:@[@"v2.get_drawing_info", @"v2.select_drawing"]];
+            if (approvals) [methods addObject:@"v2.list_approved_drawings"];
             return envelope(identifier, true, @{@"protocol": @2, @"max_frame_bytes": @(kMaxFrame), @"methods": methods});
         }
+        const bool selecting = [method isEqual:@"v2.select_drawing"];
+        if (selecting || [method isEqual:@"v2.get_drawing_info"]) {
+            if (!metadata) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
+            if (!validScopeFields(fields, !selecting) || fields.count != 1 + (!selecting && fields[@"document_token"])) {
+                return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
+            }
+            return boundedEnvelope(identifier, metadata(identifier, fields));
+        }
+        if ([method isEqual:@"v2.list_approved_drawings"]) {
+            if (!approvals) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
+            if (!validLimit(fields[@"limit"]) || fields.count != 1 + (fields[@"cursor"] != nil)) {
+                return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
+            }
+            return boundedEnvelope(identifier, approvals(identifier, fields));
+        }
+        const bool registeredRead = validDrawingId(fields[@"drawing_id"]);
         if ([method isEqual:@"v2.list_entities"]) {
+            if (registeredRead && !metadata) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
             if (!validLiveFields(fields)) return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
             return boundedEnvelope(identifier, list(identifier, fields));
         }
         bool wantEntity = [method isEqual:@"v2.get_entity"];
         if (wantEntity || [method isEqual:@"v2.list_layers"]) {
             auto handler = wantEntity ? entity : layers;
-            if (!handler) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
+            if (!handler || (registeredRead && !metadata))
+                return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
             if (!validDetailFields(fields, wantEntity)) {
                 return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
             }
@@ -317,5 +349,185 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
         NSDictionary* result = writing ? drawLine(identifier, fields) : readDrawing();
         return boundedEnvelope(identifier, result);
     }
+}
+}
+
+namespace write_bridge {
+namespace {
+class FileDescriptor {
+public:
+    explicit FileDescriptor(int fd) : fd_(fd) {}
+    ~FileDescriptor() { if (fd_ >= 0) close(fd_); }
+    FileDescriptor(const FileDescriptor&) = delete;
+    FileDescriptor& operator=(const FileDescriptor&) = delete;
+    int get() const { return fd_; }
+    void reset(int fd) { if (fd_ >= 0) close(fd_); fd_ = fd; }
+private:
+    int fd_;
+};
+
+constexpr int kDirectoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+bool localFile(int fd) {
+    struct statfs info{};
+    return fstatfs(fd, &info) == 0 && (info.f_flags & MNT_LOCAL);
+}
+
+bool ownerMode(const struct stat& info, mode_t mode) {
+    return info.st_uid == getuid() && (info.st_mode & 07777) == mode;
+}
+
+bool privateDirectory(int fd) {
+    struct stat info{};
+    return fd >= 0 && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) && ownerMode(info, 0700) && localFile(fd);
+}
+
+bool openRuntime(NSString* path, FileDescriptor& root) {
+    if (![path isAbsolutePath] || ![path.pathComponents.firstObject isEqual:@"/"]) return false;
+    root.reset(open("/", kDirectoryFlags));
+    NSArray* names = path.pathComponents;
+    for (NSUInteger i = 1; root.get() >= 0 && i < names.count; ++i) {
+        NSString* name = names[i];
+        if ([name isEqual:@"."] || [name isEqual:@".."]) return false;
+        root.reset(openat(root.get(), name.fileSystemRepresentation, kDirectoryFlags));
+    }
+    return privateDirectory(root.get());
+}
+
+NSData* readPrivate(int dir, const char* name, size_t limit, struct stat& before, bool& missing) {
+    FileDescriptor file(openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0) {
+        missing = errno == ENOENT;
+        return nil;
+    }
+    if (fstat(file.get(), &before) != 0 || !S_ISREG(before.st_mode) || !ownerMode(before, 0600) ||
+        before.st_nlink != 1 || before.st_size <= 0 || static_cast<uint64_t>(before.st_size) > limit ||
+        !localFile(file.get())) return nil;
+    NSMutableData* bytes = [NSMutableData dataWithLength:static_cast<NSUInteger>(before.st_size)];
+    size_t offset = 0;
+    while (offset < bytes.length) {
+        auto count = read(file.get(), static_cast<char*>(bytes.mutableBytes) + offset, bytes.length - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return nil;
+        offset += static_cast<size_t>(count);
+    }
+    struct stat after{}, named{};
+    if (fstat(file.get(), &after) || fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) ||
+        !sameApprovedFile(before, after) || !sameApprovedFile(before, named)) return nil;
+    return bytes;
+}
+
+NSString* digest(NSData* data) {
+    unsigned char buffer[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, static_cast<CC_LONG>(data.length), buffer);
+    return hex(buffer, sizeof(buffer));
+}
+
+bool unsignedString(id input, uint64_t& value) {
+    return [input isKindOfClass:NSString.class] && decimal(input, value);
+}
+
+bool validDigest(id input) {
+    if (![input isKindOfClass:NSString.class] || [input length] != 64) return false;
+    return validId([input substringToIndex:32]) && validId([input substringFromIndex:32]);
+}
+}
+
+bool validDrawingId(id value) {
+    if (![value isKindOfClass:NSString.class] || [value isEqual:@"legacy"]) return false;
+    NSString* drawing = value;
+    if (!drawing.length || drawing.length > 48) return false;
+    for (NSUInteger i = 0; i < drawing.length; ++i) {
+        auto c = [drawing characterAtIndex:i];
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && !(i && c == '-')) return false;
+    }
+    return true;
+}
+
+bool sameApprovedFile(const struct stat& a, const struct stat& b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+        a.st_uid == b.st_uid && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink &&
+        a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec &&
+        a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec;
+}
+
+NSString* readRegistry(NSString* runtime, NSDictionary** entries, NSString** generation) {
+    FileDescriptor root(-1);
+    if (!openRuntime(runtime, root)) return @"INVALID_REGISTRY";
+    struct stat identity{};
+    bool missing = false;
+    NSData* bytes = readPrivate(root.get(), "approved-drawings.json", 16384, identity, missing);
+    if (!bytes) return missing ? @"REGISTRY_UNAVAILABLE" : @"INVALID_REGISTRY";
+    id parsed = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class] || [parsed count] != 2) return @"INVALID_REGISTRY";
+    id version = parsed[@"version"];
+    id rows = parsed[@"drawings"];
+    if (!validLimit(version) || [version longLongValue] != 1 ||
+        ![rows isKindOfClass:NSArray.class] || [rows count] > 64) return @"INVALID_REGISTRY";
+    NSMutableDictionary* indexed = [NSMutableDictionary dictionary];
+    NSMutableSet* identities = [NSMutableSet set];
+    NSString* previous = nil;
+    for (id row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] || [row count] != 5) return @"INVALID_REGISTRY";
+        NSString* key = row[@"drawing_id"];
+        id writable = row[@"writes_allowed"];
+        uint64_t device = 0, inode = 0;
+        if (!validDrawingId(key) || (previous && [previous compare:key options:NSLiteralSearch] != NSOrderedAscending) ||
+            !writable || CFGetTypeID((__bridge CFTypeRef)writable) != CFBooleanGetTypeID() || [writable boolValue] ||
+            !validDigest(row[@"sha256"]) || !unsignedString(row[@"device"], device) ||
+            !unsignedString(row[@"inode"], inode) || !inode) return @"INVALID_REGISTRY";
+        NSArray* fileId = @[@(device), @(inode)];
+        if ([identities containsObject:fileId]) return @"INVALID_REGISTRY";
+        [identities addObject:fileId];
+        indexed[key] = row;
+        previous = key;
+    }
+    NSData* canonical = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingSortedKeys error:nil];
+    if (!canonical) return @"INVALID_REGISTRY";
+    NSMutableData* encoded = [canonical mutableCopy];
+    [encoded appendBytes:"\n" length:1];
+    if (![encoded isEqualToData:bytes]) return @"INVALID_REGISTRY";
+    const auto& m = identity.st_mtimespec;
+    const auto& c = identity.st_ctimespec;
+    NSString* stamp = [NSString stringWithFormat:@":%lld:%llu:%lld:%lld:%lld",
+        static_cast<long long>(identity.st_dev), static_cast<unsigned long long>(identity.st_ino),
+        static_cast<long long>(identity.st_size),
+        static_cast<long long>(m.tv_sec) * 1000000000 + m.tv_nsec,
+        static_cast<long long>(c.tv_sec) * 1000000000 + c.tv_nsec];
+    [encoded appendData:[stamp dataUsingEncoding:NSASCIIStringEncoding]];
+    *entries = indexed;
+    *generation = [digest(encoded) substringToIndex:32];
+    return nil;
+}
+
+NSString* verifyApproved(NSString* runtime, NSString* drawingId, ApprovedDrawing& result) {
+    if (!validDrawingId(drawingId)) return @"DRAWING_NOT_APPROVED";
+    NSDictionary* entries = nil;
+    NSString* current = nil;
+    if (NSString* error = readRegistry(runtime, &entries, &current)) return error;
+    result.generation = current;
+    NSDictionary* row = entries[drawingId];
+    if (!row) return @"DRAWING_NOT_APPROVED";
+    FileDescriptor root(-1);
+    if (!openRuntime(runtime, root)) return @"UNSAFE_DRAWING_FILE";
+    FileDescriptor drawings(openat(root.get(), "drawings", kDirectoryFlags));
+    if (!privateDirectory(drawings.get())) return @"UNSAFE_DRAWING_FILE";
+    NSString* name = [drawingId stringByAppendingString:@".dwg"];
+    bool missing = false;
+    NSData* bytes = readPrivate(drawings.get(), name.fileSystemRepresentation, 32 * 1024 * 1024,
+                                result.identity, missing);
+    if (bytes.length < 6 || std::memcmp(bytes.bytes, "AC1032", 6) != 0) return @"UNSAFE_DRAWING_FILE";
+    uint64_t device = 0, inode = 0;
+    unsignedString(row[@"device"], device);
+    unsignedString(row[@"inode"], inode);
+    if (device != static_cast<uint64_t>(result.identity.st_dev) || inode != result.identity.st_ino ||
+        ![row[@"sha256"] isEqual:digest(bytes)]) return @"DRAWING_IDENTITY_CHANGED";
+    NSDictionary* after = nil;
+    NSString* generation = nil;
+    if (readRegistry(runtime, &after, &generation) || ![result.generation isEqual:generation]) {
+        return @"DRAWING_IDENTITY_CHANGED";
+    }
+    result.path = [[runtime stringByAppendingPathComponent:@"drawings"] stringByAppendingPathComponent:name];
+    return nil;
 }
 }

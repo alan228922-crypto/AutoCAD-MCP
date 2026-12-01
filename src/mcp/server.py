@@ -37,19 +37,24 @@ def schema(properties, required=()):
 PAGE_LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 CURSOR_INPUT = {"type": "string", "minLength": 1, "maxLength": 256}
 
+DRAWING_INPUT = {"type": "string", "pattern": r"^[a-z0-9][a-z0-9-]{0,47}$"}
+TOKEN_INPUT = {"type":"string", "minLength":32, "maxLength":32, "pattern":r"^[0-9a-f]{32}$"}
+
 SCHEMAS = {
-    "get_drawing_info": schema({"source": SOURCE}),
+    "get_drawing_info": schema({"source": SOURCE, "drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT}),
     "list_entities": schema({"source": SOURCE, "layout": LAYOUT,
                              "offset": {"type": "integer", "minimum": 0, "maximum": 100000},
                              "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                             "drawing_id": {"const": "legacy"},
+                             "drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT,
                              "types": {"type": "array", "minItems": 1, "maxItems": 5,
                                        "uniqueItems": True, "items": {"enum": list(LIVE_TYPES)}},
                              "cursor": {"type": "string", "minLength": 1, "maxLength": 256}}),
-    "get_entity": schema({"drawing_id": {"const": "legacy"}, "handle": {"type": "string"},
+    "get_entity": schema({"drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT, "handle": {"type": "string"},
                           "vertex_limit": PAGE_LIMIT, "cursor": CURSOR_INPUT}, ("drawing_id", "handle")),
-    "list_layers": schema({"drawing_id": {"const": "legacy"}, "limit": PAGE_LIMIT,
+    "list_layers": schema({"drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT, "limit": PAGE_LIMIT,
                            "cursor": CURSOR_INPUT}, ("drawing_id",)),
+    "list_approved_drawings": schema({"limit": PAGE_LIMIT, "cursor": CURSOR_INPUT}),
+    "select_drawing": schema({"drawing_id": DRAWING_INPUT}, ("drawing_id",)),
     "draw_line": schema({"target_dwg": {"type": "string"}, "space": {"const": "Model"},
                          "start_wcs": POINT, "end_wcs": POINT, "layer": {"const": "0"}},
                         ("target_dwg", "space", "start_wcs", "end_wcs", "layer")),
@@ -60,6 +65,8 @@ DESCRIPTIONS = {
     "list_entities": "Page through live Model Space summaries using next_cursor, or use layout and offset for the fixed DXF snapshot.",
     "get_entity": "Read geometry for one live Model Space handle. Use next_cursor for polyline vertices.",
     "list_layers": "List the live drawing's layers in ascending handle order.",
+    "list_approved_drawings": "List operator-registered private DWG copies by ID.",
+    "select_drawing": "Verify an already open approved DWG and return its live document identity.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
@@ -173,7 +180,10 @@ def execute(tool, arguments, live, write):
                 "INVALID_GEOMETRY", "Finite, distinct WCS endpoints are required.")
         require(live and write, "WRITE_DISABLED", "DWG writing is disabled in this candidate launch.")
         return native(tool, arguments)
-    if tool in {"get_entity", "list_layers"}:
+    if "drawing_id" in arguments:
+        require(re.fullmatch(DRAWING_INPUT["pattern"], arguments["drawing_id"]),
+                "INVALID_ARGUMENT", "Invalid drawing ID.")
+    if tool in {"get_entity", "list_layers", "select_drawing", "list_approved_drawings"}:
         require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
         fields = dict(arguments)
         if tool == "get_entity":
@@ -183,14 +193,14 @@ def execute(tool, arguments, live, write):
             fields["handle"] = format(int(handle, 16), "X")
             if "vertex_limit" in fields:
                 fields["vertex_limit"] = int(fields["vertex_limit"])
-        else:
+        elif tool in {"list_layers", "list_approved_drawings"}:
             fields["limit"] = int(fields.get("limit", 20))
         return native(tool, fields)
     layout = arguments.get("layout", "Model")
     offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
     require(all(ord(char) >= 32 and ord(char) != 127 for char in layout), "INVALID_ARGUMENT", "Invalid layout name.")
     if arguments.get("source", "live") == "snapshot":
-        require(not arguments.keys() & {"drawing_id", "types", "cursor"}, "INVALID_ARGUMENT",
+        require(not arguments.keys() & {"drawing_id", "types", "cursor", "document_token"}, "INVALID_ARGUMENT",
                 "Drawing ID, type filters and cursors apply only to live Model Space.")
         return snapshot(tool, layout, offset, limit)
     require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
@@ -201,9 +211,13 @@ def execute(tool, arguments, live, write):
         fields = {"drawing_id": arguments.get("drawing_id", "legacy"), "limit": limit}
         if "types" in arguments:
             fields["types"] = sorted(arguments["types"])
-        if "cursor" in arguments:
-            fields["cursor"] = arguments["cursor"]
+        for key in ("cursor", "document_token"):
+            if key in arguments:
+                fields[key] = arguments[key]
         return native(tool, fields)
+    if "drawing_id" in arguments:
+        return native(tool, {k: arguments[k] for k in ("drawing_id", "document_token") if k in arguments})
+    require("document_token" not in arguments, "INVALID_ARGUMENT", "A document token requires a drawing ID.")
     return native(tool, {"layout": layout, "offset": offset, "limit": limit})
 
 

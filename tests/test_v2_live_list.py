@@ -108,7 +108,7 @@ class V2LiveList(unittest.TestCase):
     def test_non_model_and_invalid_pagination_are_rejected_before_socket(self):
         self.assert_refused("UNSUPPORTED_LAYOUT", layout="ISO A1 布局")
         for arguments in ({"offset": 1}, {"offset": 0, "cursor": cursor()},
-                          {"types": []}, {"types": ["LINE", "LINE"]}, {"drawing_id": "other"}):
+                          {"types": []}, {"types": ["LINE", "LINE"]}, {"drawing_id": "../other"}):
             with self.subTest(arguments=arguments):
                 self.assert_refused("INVALID_ARGUMENT", **arguments)
         self.wire.assert_not_called()
@@ -122,7 +122,7 @@ class V2LiveList(unittest.TestCase):
         valid = page("12", next_cursor=cursor("12"))
         bad = (
             valid | {"path": "/tmp/other.dwg"}, valid | {"source": "dxf_snapshot"},
-            valid | {"drawing_id": "other"}, valid | {"space": "Paper"},
+            valid | {"drawing_id": "../other"}, valid | {"space": "Paper"},
             valid | {"revision": True}, valid | {"extra": True},
             valid | {"entities": page("12", "12")["entities"]},
             valid | {"entities": [valid["entities"][0] | {"owner_handle": "2"}]},
@@ -382,7 +382,7 @@ class NativeWire(unittest.TestCase):
     def test_native_allowlist_and_legacy_paths(self):
         request = V2Frames.request | {"method": METHOD, "params": {"drawing_id": "legacy", "limit": 20}}
         self.assertEqual(self.wire(frame(request))["data"], {"dispatched": True})
-        for fields in ({"drawing_id": "other"}, {"limit": True}, {"limit": 101},
+        for fields in ({"drawing_id": "../other"}, {"limit": True}, {"limit": 101},
                        {"types": ["LINE", "LINE"]}, {"types": ["TEXT"]}, {"offset": 0}):
             invalid = request | {"params": request["params"] | fields}
             self.assertEqual(self.wire(frame(invalid))["data"]["error"], "INVALID_ARGUMENT")
