@@ -1,4 +1,4 @@
-"""Prepare the private runtime, or register and revoke read-only DWG copies."""
+"""Prepare the private runtime, or enroll and revoke private DWG copies."""
 
 import argparse
 import fcntl
@@ -35,7 +35,7 @@ def create_once(path, payload):
     return True
 
 
-def edit_registry(runtime, register, revoke):
+def edit_registry(runtime, register, revoke, writes_allowed=False):
     rules = runpy.run_path(str(ROOT / "src/mcp/drawing_registry.py"))
     error_type = rules["RegistryError"]
     drawing_id = register[0] if register else revoke
@@ -59,7 +59,7 @@ def edit_registry(runtime, register, revoke):
                        for key, row in entries.items() if key != drawing_id):
                     raise SystemExit("Another ID already uses this file identity.")
                 entries[drawing_id] = {"drawing_id": drawing_id, "device": str(device), "inode": str(inode),
-                                       "sha256": copy.sha256, "writes_allowed": False}
+                                       "sha256": copy.sha256, "writes_allowed": writes_allowed}
                 if len(entries) > 64:
                     raise SystemExit("The drawing registry is limited to 64 copies.")
             elif entries.pop(drawing_id, None) is None:
@@ -81,13 +81,15 @@ def edit_registry(runtime, register, revoke):
                     pass
     except (error_type, OSError) as exc:
         raise SystemExit(f"Registry unchanged: {exc}") from exc
-    print(f"{'Registered read-only' if register else 'Revoked'}: {drawing_id}")
+    action = "Registered for approved writes" if writes_allowed else "Registered read-only"
+    print(f"{action if register else 'Revoked'}: {drawing_id}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     changes = parser.add_mutually_exclusive_group()
     changes.add_argument("--register", nargs=2, metavar=("DRAWING_ID", "SHA256"))
+    changes.add_argument("--register-write", nargs=2, metavar=("DRAWING_ID", "SHA256"))
     changes.add_argument("--revoke", metavar="DRAWING_ID")
     args = parser.parse_args()
 
@@ -95,10 +97,11 @@ def main():
         raise SystemExit(f"The supplied Bridge targets {DEPLOYMENT_ROOT}.")
     runtime = ROOT / "runtime"
     private_dir(runtime)
-    if args.register or args.revoke:
-        edit_registry(runtime, args.register, args.revoke)
+    if args.register or args.register_write or args.revoke:
+        edit_registry(runtime, args.register or args.register_write, args.revoke, bool(args.register_write))
         return
     private_dir(runtime / "drawings")
+    private_dir(runtime / "approvals")
     template = (ROOT / "examples/Line_Template.dwg").read_bytes()
     if not template.startswith(b"AC1032") or hashlib.sha256(template).hexdigest() != TEMPLATE_SHA256:
         raise SystemExit("The fixed DWG template does not match its approved digest.")

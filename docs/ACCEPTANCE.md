@@ -96,3 +96,7 @@ P2-B 待實機比對五種幾何、長折線、Paper／巢狀／擦除 Handle、
 - 以唯讀原生輔助探針比對獨立派生 DXF 的 350°→10° ARC、傾斜法向、折線高程與非零 bulge，以及帶旋轉、縮放與非零基點的 INSERT 變換。518 層分 29 頁，核對中文、鎖定、凍結、關閉及 RGB，無漏無重。五層與 518 層首次原生 request/reply 分別約 100 ms、101 ms，包含 Socket 和主執行緒排程。Xref-dependent=true 僅有離線覆蓋。
 - 原生負向檢查涵蓋未登錄 ID、額外路徑欄位、未見核准後開啟事件、符號連結、hard link、不安全權限、錯誤檔頭、SHA 變更、同 SHA 原子替換、另存後路徑變更、Paper Space／巢狀 Owner、缺失 Handle、無效或過期游標、4097-byte 請求。舊 Bundle 能力缺失由離線契約測試核對。等待 LINE 首點回 `DRAWING_BUSY`；Save As 模態等待約 5 秒後逾時。一次 AX 點選圖紙頁籤後連線逾時；正常恢復焦點後可再讀取，改用原生文件切換快捷鍵完成切回測試。SDK 讀取沿用主執行緒、Application Context 和唯讀物件生命週期。
 - 以官方 Extension 確認 `legacy` 原始固定副本仍回原生空白 Model Space。AutoCAD 正常退出，驗收 VS Code 視窗已關閉、唯讀隔離設定已停用、Socket 已移除。P1-B 來源、參考 DXF、A/B 和固定 runtime 的 SHA 均維持基準。派生登錄已撤銷，兩份主要核准副本留在私人 runtime。
+
+## P3-A LINE 寫入驗收
+
+2026-12-02，`P3_A_WRITE_ACCEPTANCE_PENDING`。81 項離線測試通過，Xcode 16.3／ObjectARX for Mac 2027 的 x86_64 Release 候選建置與簽章通過。執行檔 SHA-256 為 `2e1a778f4fcd5c879bcf8a662bb8996e693a0c8c4cf46e23bfa24d09ae778a06`，路徑為 `build/p3-a/products/Release/WriteMVPBridge.bundle`。實機交易、人工 QSAVE、重開及 DXF 完整性仍待具體核准與驗收。

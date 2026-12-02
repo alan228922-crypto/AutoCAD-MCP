@@ -149,7 +149,7 @@ def snapshot(runtime):
         for row in rows:
             key = row["drawing_id"]
             file_id = (row["device"], row["inode"])
-            if (not valid_id(key) or key in entries or row["writes_allowed"] is not False
+            if (not valid_id(key) or key in entries or type(row["writes_allowed"]) is not bool
                     or not isinstance(row["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
                     or not all(decimal(v) for v in file_id) or file_id in identities or file_id[1] == "0"
                     or set(row) != {"drawing_id", "sha256", "device", "inode", "writes_allowed"}):

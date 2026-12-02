@@ -9,6 +9,8 @@ import socket
 import stat
 import struct
 import sys
+from threading import Lock
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent
@@ -21,6 +23,8 @@ spec.loader.exec_module(registry)
 RUNTIME = server.RUNTIME
 META_METHODS = {"get_drawing_info": "v2.get_drawing_info", "select_drawing": "v2.select_drawing"}
 REGISTRY_METHOD = "v2.list_approved_drawings"
+PREVIEW_METHOD = "v2.preview_operation"
+APPLY_METHOD = "v2.apply_operation"
 REGISTRY_MASK = 34
 SOCKET = Path(f"/private/tmp/autocad-mcp-{os.getuid()}/native.sock")
 FRAME_LIMIT = 4096
@@ -31,6 +35,16 @@ BAD_REPLY = "BAD_NATIVE_RESPONSE"
 IDENTITY_FIELDS = {"source", "path", "drawing_id", "document_token", "revision"}
 HANDLE = r"[1-9A-F][0-9A-F]{0,15}"
 TOKEN = r"[0-9a-f]{32}"
+TICKET_FIELDS = {"preview_id", "drawing_id", "document_token", "revision", "dwg_sha256",
+                 "operation", "arguments", "expires_at_unix"}
+PREVIEW_FIELDS = TICKET_FIELDS | {"source", "registry_generation", "model_owner_handle",
+                                 "before", "after", "required_write_permission", "valid"}
+APPLY_FIELDS = {"source", "drawing_id", "document_token", "revision", "operation",
+                "handle", "type", "layer", "saved"}
+MAX_PREVIEWS = 32
+PREVIEW_TTL = 300
+PREVIEWS = {}
+PREVIEW_LOCK = Lock()
 CURSOR = re.compile(
     rf"(?P<session>{TOKEN})\.(?P<document>{TOKEN})\.(?P<revision>0|[1-9][0-9]{{0,19}})"
     rf"\.(?P<expires>[1-9][0-9]{{0,19}})\.(?P<mask>0|[1-9][0-9]?)\.(?P<owner>{HANDLE})"
@@ -110,6 +124,10 @@ def native(tool, arguments):
 
 
 def dispatch(tool, arguments):
+    if tool == "preview_operation":
+        return preview_operation(arguments)
+    if tool == "apply_operation":
+        return apply_operation(arguments)
     if tool == "list_approved_drawings":
         return list_approved(arguments)
     if tool in META_METHODS and "drawing_id" in arguments:
@@ -142,8 +160,8 @@ def dispatch(tool, arguments):
     return data | {"request_id": request_id, "native_source": data["source"], "source": "autocad_live", "live": True}
 
 
-def read_request(method, params):
-    request_id = uuid.uuid4().hex
+def read_request(method, params, request_id=None):
+    request_id = request_id or uuid.uuid4().hex
     reply = exchange_native({"id": request_id, "method": method, "params": params})
     data = reply["data"]
     if not reply["success"]:
@@ -153,7 +171,7 @@ def read_request(method, params):
                        "BAD_NATIVE_RESPONSE", "ObjectARX returned an invalid error.")
         if code == "METHOD_NOT_ALLOWED":
             code = "NATIVE_METHOD_UNAVAILABLE"
-        raise server.Refused(code, f"ObjectARX request {request_id}: {code}.")
+        raise server.Refused(code, f"ObjectARX request {request_id}: {code}.", request_id)
     return request_id, data
 
 
@@ -238,9 +256,9 @@ def list_approved(fields):
     end = start + len(rows)
     server.require(start <= len(keys) and end <= len(keys) and len(rows) <= fields["limit"]
                    and (end == len(keys) or rows)
-                   and rows == [{"drawing_id": k, "name": k + ".dwg", "writes_allowed": False,
+                   and rows == [{"drawing_id": k, "name": k + ".dwg", "writes_allowed": current.entries[k]["writes_allowed"],
                                  "status": "registered"} for k in keys[start:end]]
-                   and all(row["writes_allowed"] is False for row in rows),
+                   and all(type(row["writes_allowed"]) is bool for row in rows),
                    BAD_REPLY, "Native approval catalogue rows differ.")
     if end < len(keys):
         following = parse_cursor(data["next_cursor"], BAD_REPLY, (REGISTRY_MASK,))
@@ -456,3 +474,198 @@ def validate_layers(data, args, previous):
     if data["next_cursor"] is not None:
         server.require(bool(rows), BAD_REPLY, "Layer cursor did not advance.")
         check_next(data["next_cursor"], data, data["layer_table_handle"], LAYER_MASK, last, previous)
+
+
+def write_context(drawing_id):
+    catalogue = registry.snapshot(RUNTIME)
+    drawing = registry.verify(RUNTIME, catalogue, drawing_id)
+    server.require(registry.snapshot(RUNTIME) == catalogue, "DRAWING_IDENTITY_CHANGED",
+                   "The drawing approval changed during verification.")
+    server.require(catalogue.entries[drawing_id]["writes_allowed"] is True, "WRITE_DISABLED",
+                   "The drawing registry entry does not permit writes.")
+    return catalogue.generation, drawing
+
+
+def expire_previews(now, steady):
+    for key, (_, expected, _, deadline) in list(PREVIEWS.items()):
+        if now >= expected["expires_at_unix"] or steady >= deadline:
+            del PREVIEWS[key]
+
+
+def preview_operation(fields):
+    drawing_id = fields["drawing_id"]
+    server.require(registry.valid_id(drawing_id), "DRAWING_NOT_APPROVED", "Use an approved drawing ID.")
+    require_capability(PREVIEW_METHOD, drawing_id)
+    generation, drawing = write_context(drawing_id)
+    request_id, data = read_request(PREVIEW_METHOD, fields)
+    server.require(write_context(drawing_id) == (generation, drawing), "DRAWING_IDENTITY_CHANGED",
+                   "The drawing or its approval changed during preview.")
+    now = int(time.time())
+    server.require(set(data) == PREVIEW_FIELDS and data["source"] == "autocad_objectarx"
+                   and data["drawing_id"] == drawing_id and matches(TOKEN, data["document_token"])
+                   and type(data["revision"]) is int and 0 <= data["revision"] < 2**64
+                   and data["dwg_sha256"] == drawing.sha256 and data["registry_generation"] == generation
+                   and matches(HANDLE, data["model_owner_handle"]) and matches(TOKEN, data["preview_id"])
+                   and type(data["expires_at_unix"]) is int and now < data["expires_at_unix"] <= now + PREVIEW_TTL
+                   and data["operation"] == fields["operation"] and data["before"] is None
+                   and data["required_write_permission"] is True and data["valid"] is True,
+                   BAD_REPLY, "Native preview identity or policy is malformed.")
+    line = server.normalized_line(data["arguments"], BAD_REPLY)
+    requested = fields["arguments"]
+    after = data["after"]
+    server.require(line["layer"].casefold() == requested["layer"].casefold()
+                   and all(line[k] == requested[k] for k in ("start_wcs", "end_wcs"))
+                   and isinstance(after, dict) and set(after) == set(line) | {"type", "length"}
+                   and after["type"] == "LINE" and finite(after["length"])
+                   and math.isclose(after["length"], math.dist(line["start_wcs"], line["end_wcs"]), rel_tol=1e-12)
+                   and server.normalized_line({k: after[k] for k in line}, BAD_REPLY) == line,
+                   BAD_REPLY, "Native preview geometry differs from the requested LINE.")
+    expected = {k: data[k] for k in TICKET_FIELDS} | {"arguments": line}
+    with PREVIEW_LOCK:
+        steady = time.monotonic()
+        expire_previews(now, steady)
+        key = data["preview_id"]
+        server.require(key not in PREVIEWS, BAD_REPLY, "Native preview ID was reused.")
+        server.require(len(PREVIEWS) < MAX_PREVIEWS, "PREVIEW_LIMIT_EXCEEDED", "The live preview cache is full.")
+        PREVIEWS[key] = (generation, expected, drawing, steady + data["expires_at_unix"] - now)
+    return live_result(data, request_id)
+
+
+def marker_present(directory, name):
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def create_marker(directory, name, request_id):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        if not registry.private(os.fstat(stream.fileno()), 0o600):
+            raise OSError("Could not create a private approval marker")
+        marker = (request_id + "\n").encode("ascii")
+        if stream.write(marker) != len(marker):
+            raise OSError("Incomplete approval marker")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.fsync(directory)
+
+
+def consume_write_approval(directory, expected, request_id):
+    preview_id = expected["preview_id"]
+    drawing_id = expected["drawing_id"]
+    consumed = preview_id + ".consumed"
+    pending = drawing_id + ".pending"
+    server.require(not marker_present(directory, consumed) and not marker_present(directory, preview_id + ".native-attempt"),
+                   "APPROVAL_CONSUMED", "This preview has already been attempted.")
+    server.require(not marker_present(directory, pending) and not marker_present(directory, drawing_id + ".native-pending"),
+                   "WRITE_CYCLE_PENDING", "The drawing has a pending write cycle.")
+    try:
+        raw, identity = registry.read_at(directory, preview_id + ".json", 8192, "APPROVAL_MISMATCH")
+    except FileNotFoundError as exc:
+        raise server.Refused("APPROVAL_REQUIRED", "The operator has not installed this preview's approval.") from exc
+    except OSError as exc:
+        raise server.Refused("APPROVAL_MISMATCH", "The private approval file could not be read.") from exc
+    try:
+        ticket = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
+        raise server.Refused("APPROVAL_MISMATCH", "The approval is not valid UTF-8 JSON.") from exc
+    code = "APPROVAL_MISMATCH"
+    server.require(isinstance(ticket, dict) and set(ticket) == TICKET_FIELDS
+                   and type(ticket["revision"]) is int and type(ticket["expires_at_unix"]) is int
+                   and time.time() < ticket["expires_at_unix"] <= expected["expires_at_unix"]
+                   and all(ticket[k] == expected[k] for k in TICKET_FIELDS - {"arguments", "expires_at_unix"})
+                   and server.normalized_line(ticket["arguments"], code) == expected["arguments"],
+                   code, "The approval does not bind the exact unexpired LINE preview.")
+    try:
+        create_marker(directory, pending, request_id)
+    except FileExistsError as exc:
+        raise server.Refused("WRITE_CYCLE_PENDING", "The drawing has a pending write cycle.") from exc
+    create_marker(directory, consumed, request_id)
+    present = os.stat(preview_id + ".json", dir_fd=directory, follow_symlinks=False)
+    if registry.file_identity(present) != identity:
+        raise OSError("The approval changed while its markers were created")
+
+
+def claim_write_approval(expected, request_id):
+    try:
+        with registry.private_root(RUNTIME) as root:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                directory = os.open("approvals", flags, dir_fd=root)
+            except FileNotFoundError as exc:
+                raise server.Refused("APPROVAL_REQUIRED", "The operator has not installed an approvals directory.") from exc
+            except OSError as exc:
+                raise server.Refused("APPROVAL_MISMATCH", "The private approvals directory could not be opened.") from exc
+            try:
+                opened = os.fstat(directory)
+                server.require(registry.private(opened, 0o700) and registry.local_filesystem(directory),
+                               "APPROVAL_MISMATCH", "A local owner-only approvals directory is required.")
+                consume_write_approval(directory, expected, request_id)
+                present = os.stat("approvals", dir_fd=root, follow_symlinks=False)
+                if not stat.S_ISDIR(present.st_mode) or not registry.private(present, 0o700) or (
+                        present.st_dev, present.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise OSError("The approvals directory changed while its markers were created")
+            finally:
+                os.close(directory)
+    except (server.Refused, registry.RegistryError):
+        raise
+    except Exception as exc:
+        # An error may have followed marker creation, including a partial claim.
+        raise unconfirmed(request_id) from exc
+
+
+def apply_operation(fields):
+    drawing_id, preview_id = fields["drawing_id"], fields["preview_id"]
+    server.require(registry.valid_id(drawing_id), "DRAWING_NOT_APPROVED", "Use an approved drawing ID.")
+    with PREVIEW_LOCK:
+        expire_previews(int(time.time()), time.monotonic())
+        lease = PREVIEWS.get(preview_id)
+    server.require(lease is not None and lease[1]["drawing_id"] == drawing_id,
+                   "PREVIEW_STALE", "No matching unexpired preview exists in this MCP process.")
+    generation, expected, drawing, deadline = lease
+    require_capability(APPLY_METHOD, drawing_id)
+    server.require(write_context(drawing_id) == (generation, drawing), "PREVIEW_STALE",
+                   "The drawing or its approval differs from the preview.")
+    request_id = uuid.uuid4().hex
+    with PREVIEW_LOCK:
+        server.require(time.time() < expected["expires_at_unix"] and time.monotonic() < deadline,
+                       "PREVIEW_STALE", "The preview lease expired before approval could be consumed.")
+        claim_write_approval(expected, request_id)
+    try:
+        _, data = read_request(APPLY_METHOD, fields, request_id)
+    except server.Refused as exc:
+        if exc.code in APPLY_REFUSALS:
+            raise
+        raise unconfirmed(request_id) from exc
+    except Exception as exc:
+        raise unconfirmed(request_id) from exc
+    try:
+        server.require(set(data) == APPLY_FIELDS and data["source"] == "autocad_objectarx"
+                       and data["drawing_id"] == drawing_id and data["document_token"] == expected["document_token"]
+                       and type(data["revision"]) is int and expected["revision"] < data["revision"] < 2**64
+                       and data["operation"] == expected["operation"] and matches(HANDLE, data["handle"])
+                       and data["type"] == "LINE" and data["layer"] == expected["arguments"]["layer"]
+                       and data["saved"] is False and write_context(drawing_id) == (generation, drawing),
+                       BAD_REPLY, "Native commit proof or the unsaved drawing baseline differs.")
+    except Exception as exc:
+        raise unconfirmed(request_id) from exc
+    return live_result(data, request_id)
+
+
+# Refusals whose native contract establishes that no mutation occurred.
+APPLY_REFUSALS = {
+    "ACTIVE_DRAWING_MISMATCH", "APPROVAL_CONSUMED", "APPROVAL_MISMATCH", "APPROVAL_REQUIRED",
+    "CURSOR_STALE", "DOCUMENT_STALE", "DRAWING_BUSY", "DRAWING_IDENTITY_CHANGED",
+    "DRAWING_NOT_APPROVED", "DRAWING_NOT_WRITABLE", "DRAWING_OPEN_NOT_VERIFIED", "DRAWING_STATE_UNAVAILABLE",
+    "INVALID_REGISTRY", "LAYER_NOT_USABLE", "MAIN_THREAD_REQUIRED", "MODEL_SPACE_UNAVAILABLE",
+    "NO_ACTIVE_DRAWING", "PREVIEW_STALE", "REGISTRY_UNAVAILABLE", "TRANSACTION_FAILED",
+    "UNSAFE_DRAWING_FILE", "UNSAFE_DRAWING_STATE", "WRITE_CYCLE_PENDING",
+}
+
+
+def unconfirmed(request_id):
+    return server.Refused("WRITE_RESULT_UNCONFIRMED",
+                          f"ObjectARX request {request_id} could not be confirmed. Do not retry.", request_id)

@@ -74,7 +74,8 @@ class V1McpBaseline(unittest.TestCase):
             "list_entities": {"source", "layout", "offset", "limit", "drawing_id", "types", "cursor", "document_token"},
             "draw_line": {"target_dwg", "space", "start_wcs", "end_wcs", "layer"},
         }
-        self.assertEqual(set(server.SCHEMAS), set(fields) | {"get_entity", "list_layers", "list_approved_drawings", "select_drawing"})
+        self.assertEqual(set(server.SCHEMAS), set(fields) | {"get_entity", "list_layers", "list_approved_drawings",
+                                                           "select_drawing", "preview_operation", "apply_operation"})
         self.assertEqual(client.approved_arguments(), LINE_ARGUMENTS)
         for tool, names in fields.items():
             with self.subTest(tool=tool):

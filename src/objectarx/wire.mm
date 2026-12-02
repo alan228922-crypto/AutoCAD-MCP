@@ -6,7 +6,11 @@
 #include <sys/mount.h>
 #include <unistd.h>
 #include <charconv>
+#include <cmath>
 #include <cstring>
+#include <ctime>
+#include <string_view>
+#include <vector>
 
 namespace write_bridge {
 namespace {
@@ -32,6 +36,71 @@ bool decimal(NSString* value, uint64_t& number) {
     const char* end = start + std::strlen(start);
     auto parsed = std::from_chars(start, end, number);
     return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+bool jsonWhitespace(char c) {
+    return c == ' ' || c == '\r' || c == '\n' || c == '\t';
+}
+
+// Supplement Foundation's grammar checks with strict object keys, trailing
+// comma rejection and unsigned ticket integers before number coercion.
+bool strictJsonFields(NSData* data, bool approval = false) {
+    std::string_view raw(static_cast<const char*>(data.bytes), data.length);
+    std::vector<NSMutableSet*> objects;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '{') {
+            if (objects.size() == 16) return false;
+            objects.push_back([NSMutableSet set]);
+        } else if (raw[i] == '}' || raw[i] == ']') {
+            size_t previous = i;
+            while (previous && jsonWhitespace(raw[previous - 1])) --previous;
+            if (previous && raw[previous - 1] == ',') return false;
+            if (raw[i] == '}') {
+                if (objects.empty()) return false;
+                objects.pop_back();
+            }
+        } else if (raw[i] == '"') {
+            const size_t start = i++;
+            while (i < raw.size() && raw[i] != '"') {
+                if (raw[i] == '\\') ++i;
+                ++i;
+            }
+            if (i >= raw.size()) return false;
+            size_t next = i + 1;
+            while (next < raw.size() && jsonWhitespace(raw[next])) ++next;
+            if (next == raw.size() || raw[next] != ':') continue;
+            NSData* fragment = [NSData dataWithBytes:raw.data() + start length:i + 1 - start];
+            NSString* key = [NSJSONSerialization JSONObjectWithData:fragment
+                options:NSJSONReadingFragmentsAllowed error:nil];
+            if (!key || objects.empty() || [objects.back() containsObject:key]) return false;
+            [objects.back() addObject:key];
+            if (approval && objects.size() == 1 && ([key isEqual:@"revision"] || [key isEqual:@"expires_at_unix"])) {
+                size_t value = next + 1;
+                while (value < raw.size() && jsonWhitespace(raw[value])) ++value;
+                uint64_t number = 0;
+                auto converted = std::from_chars(raw.data() + value, raw.data() + raw.size(), number);
+                if (converted.ec != std::errc{} || converted.ptr == raw.data() + raw.size() ||
+                    (*converted.ptr != ',' && *converted.ptr != '}' && !jsonWhitespace(*converted.ptr))) return false;
+            }
+        }
+    }
+    return objects.empty();
+}
+
+bool strictBoolean(id value) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+bool linePoint(id value, double (&point)[3]) {
+    if (![value isKindOfClass:NSArray.class] || [value count] != 3) return false;
+    NSArray* coordinates = value;
+    for (NSUInteger i = 0; i < coordinates.count; ++i) {
+        id number = coordinates[i];
+        if (![number isKindOfClass:NSNumber.class] || strictBoolean(number)) return false;
+        point[i] = [number doubleValue];
+        if (!std::isfinite(point[i]) || std::abs(point[i]) > 1e9) return false;
+    }
+    return point[2] == 0;
 }
 
 NSArray* supportedTypes() {
@@ -132,6 +201,14 @@ bool validLayerName(id value) {
     auto* controls = [NSCharacterSet characterSetWithRange:NSMakeRange(0, 32)];
     return [value rangeOfCharacterFromSet:controls].location == NSNotFound &&
            [value rangeOfString:@"\x7f"].location == NSNotFound;
+}
+
+bool validLineArguments(NSDictionary* fields) {
+    if (![fields isKindOfClass:NSDictionary.class] || fields.count != 3 || !validLayerName(fields[@"layer"]) ||
+        ![fields[@"layer"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return false;
+    double start[3], end[3];
+    return linePoint(fields[@"start_wcs"], start) && linePoint(fields[@"end_wcs"], end) &&
+        std::hypot(start[0] - end[0], start[1] - end[1]) >= 1e-8;
 }
 
 unsigned liveFilter(NSArray* types) {
@@ -265,7 +342,8 @@ bool requestReady(const std::string& frame, bool endOfInput) {
 }
 
 std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
-                  DrawingLister entity, DrawingLister layers, DrawingLister metadata, DrawingLister approvals) {
+                  DrawingLister entity, DrawingLister layers, DrawingLister metadata, DrawingLister approvals,
+                  DrawingLister preview, DrawingLister apply) {
     @autoreleasepool {
         const bool oversized = frame.size() > kMaxFrame;
         NSString* frameError = oversized ? @"FRAME_TOO_LARGE" : @"INVALID_FRAME";
@@ -289,6 +367,12 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
             return envelope(identifier, false, @{@"error": @"INVALID_REQUEST"});
         }
         bool writing = [method isEqualToString:@"draw_line"];
+        const bool previewing = [method isEqual:@"v2.preview_operation"];
+        const bool applying = [method isEqual:@"v2.apply_operation"];
+        if (writing || previewing || applying) {
+            NSData* raw = [NSData dataWithBytes:frame.data() length:frame.size()];
+            if (!strictJsonFields(raw)) return envelope(identifier, false, @{@"error": @"INVALID_REQUEST"});
+        }
         NSDictionary* fields = params;
         if ([method isEqual:@"v2.capabilities"]) {
             if (fields.count != 0) return envelope(identifier, false, @{@"error": @"INVALID_REQUEST"});
@@ -297,7 +381,19 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
             if (layers) [methods addObject:@"v2.list_layers"];
             if (metadata) [methods addObjectsFromArray:@[@"v2.get_drawing_info", @"v2.select_drawing"]];
             if (approvals) [methods addObject:@"v2.list_approved_drawings"];
+            if (preview) [methods addObject:@"v2.preview_operation"];
+            if (apply) [methods addObject:@"v2.apply_operation"];
             return envelope(identifier, true, @{@"protocol": @2, @"max_frame_bytes": @(kMaxFrame), @"methods": methods});
+        }
+        if (previewing || applying) {
+            auto handler = previewing ? preview : apply;
+            if (!handler) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
+            if (!validDrawingId(fields[@"drawing_id"]) || fields.count != (previewing ? 3 : 2) ||
+                (previewing && (![fields[@"operation"] isEqual:@"create_line"] || !validLineArguments(fields[@"arguments"]))) ||
+                (applying && !validId(fields[@"preview_id"]))) {
+                return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
+            }
+            return boundedEnvelope(identifier, handler(identifier, fields));
         }
         const bool selecting = [method isEqual:@"v2.select_drawing"];
         if (selecting || [method isEqual:@"v2.get_drawing_info"]) {
@@ -431,6 +527,76 @@ bool validDigest(id input) {
     if (![input isKindOfClass:NSString.class] || [input length] != 64) return false;
     return validId([input substringToIndex:32]) && validId([input substringFromIndex:32]);
 }
+
+bool unsignedNumber(id value, uint64_t& number) {
+    return [value isKindOfClass:NSNumber.class] && !strictBoolean(value) &&
+        decimal([value stringValue], number);
+}
+
+bool sameLineArguments(NSDictionary* a, NSDictionary* b) {
+    if (!validLineArguments(a) || !validLineArguments(b) ||
+        [a[@"layer"] compare:b[@"layer"] options:NSLiteralSearch] != NSOrderedSame) return false;
+    for (NSString* key in @[@"start_wcs", @"end_wcs"]) {
+        for (NSUInteger i = 0; i < 3; ++i) {
+            if ([a[key][i] doubleValue] != [b[key][i] doubleValue]) return false;
+        }
+    }
+    return true;
+}
+
+bool approvalMatches(NSDictionary* ticket, NSDictionary* preview, uint64_t& expires) {
+    uint64_t revision = 0, expectedRevision = 0, previewExpires = 0;
+    if (ticket.count != 8 || !unsignedNumber(ticket[@"revision"], revision) ||
+        !unsignedNumber(preview[@"revision"], expectedRevision) || revision != expectedRevision ||
+        !unsignedNumber(ticket[@"expires_at_unix"], expires) ||
+        !unsignedNumber(preview[@"expires_at_unix"], previewExpires) || expires > previewExpires ||
+        !validId(preview[@"document_token"]) || !validDigest(preview[@"dwg_sha256"]) ||
+        ![preview[@"operation"] isEqual:@"create_line"]) return false;
+    for (NSString* key in @[@"preview_id", @"drawing_id", @"document_token", @"dwg_sha256", @"operation"]) {
+        if (![ticket[key] isEqual:preview[key]]) return false;
+    }
+    return sameLineArguments(ticket[@"arguments"], preview[@"arguments"]);
+}
+
+bool future(uint64_t timestamp) {
+    const auto now = std::time(nullptr);
+    return now >= 0 && timestamp > static_cast<uint64_t>(now);
+}
+
+NSString* markerConflict(int directory, NSString* name, NSString* code, NSString* inspectionError) {
+    struct stat info{};
+    if (fstatat(directory, name.fileSystemRepresentation, &info, AT_SYMLINK_NOFOLLOW) == 0) return code;
+    return errno == ENOENT ? nil : inspectionError;
+}
+
+bool markerMatches(int directory, NSString* name, NSData* expected) {
+    struct stat identity{};
+    bool missing = false;
+    return [readPrivate(directory, name.fileSystemRepresentation, expected.length, identity, missing)
+            isEqualToData:expected];
+}
+
+NSString* claimMarker(int directory, NSString* name, NSData* request, NSString* conflict) {
+    constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    FileDescriptor marker(openat(directory, name.fileSystemRepresentation, flags, 0600));
+    if (marker.get() < 0) return errno == EEXIST ? conflict : @"WRITE_RESULT_UNCONFIRMED";
+    if (fchmod(marker.get(), 0600) != 0) return @"WRITE_RESULT_UNCONFIRMED";
+    size_t offset = 0;
+    while (offset < request.length) {
+        const auto size = write(marker.get(), static_cast<const char*>(request.bytes) + offset, request.length - offset);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) return @"WRITE_RESULT_UNCONFIRMED";
+        offset += static_cast<size_t>(size);
+    }
+    return fsync(marker.get()) == 0 && fsync(directory) == 0 ? nil : @"WRITE_RESULT_UNCONFIRMED";
+}
+
+bool sameDirectory(int root, int approvals) {
+    struct stat opened{}, current{};
+    return fstat(approvals, &opened) == 0 && fstatat(root, "approvals", &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        opened.st_dev == current.st_dev && opened.st_ino == current.st_ino &&
+        S_ISDIR(current.st_mode) && ownerMode(current, 0700);
+}
 }
 
 bool validDrawingId(id value) {
@@ -473,7 +639,7 @@ NSString* readRegistry(NSString* runtime, NSDictionary** entries, NSString** gen
         id writable = row[@"writes_allowed"];
         uint64_t device = 0, inode = 0;
         if (!validDrawingId(key) || (previous && [previous compare:key options:NSLiteralSearch] != NSOrderedAscending) ||
-            !writable || CFGetTypeID((__bridge CFTypeRef)writable) != CFBooleanGetTypeID() || [writable boolValue] ||
+            !strictBoolean(writable) ||
             !validDigest(row[@"sha256"]) || !unsignedString(row[@"device"], device) ||
             !unsignedString(row[@"inode"], inode) || !inode) return @"INVALID_REGISTRY";
         NSArray* fileId = @[@(device), @(inode)];
@@ -528,6 +694,70 @@ NSString* verifyApproved(NSString* runtime, NSString* drawingId, ApprovedDrawing
         return @"DRAWING_IDENTITY_CHANGED";
     }
     result.path = [[runtime stringByAppendingPathComponent:@"drawings"] stringByAppendingPathComponent:name];
+    result.sha256 = row[@"sha256"];
+    result.writesAllowed = [row[@"writes_allowed"] boolValue];
+    return nil;
+}
+
+NSString* checkNativeWriteCycle(NSString* runtime, NSString* drawingId) {
+    if (!validDrawingId(drawingId)) return @"INVALID_ARGUMENT";
+    FileDescriptor root(-1);
+    if (!openRuntime(runtime, root)) return @"APPROVAL_MISMATCH";
+    FileDescriptor approvals(openat(root.get(), "approvals", kDirectoryFlags));
+    if (approvals.get() < 0) return errno == ENOENT ? nil : @"APPROVAL_MISMATCH";
+    if (!privateDirectory(approvals.get())) return @"APPROVAL_MISMATCH";
+    for (NSString* suffix in @[@".pending", @".native-pending"]) {
+        if (NSString* error = markerConflict(approvals.get(), [drawingId stringByAppendingString:suffix],
+                                            @"WRITE_CYCLE_PENDING", @"APPROVAL_MISMATCH")) return error;
+    }
+    return sameDirectory(root.get(), approvals.get()) ? nil : @"APPROVAL_MISMATCH";
+}
+
+NSString* checkWriteApproval(NSString* runtime, NSDictionary* preview, NSString* requestId, bool claim) {
+    if (![preview isKindOfClass:NSDictionary.class]) return @"APPROVAL_MISMATCH";
+    NSString* drawing = preview[@"drawing_id"];
+    NSString* previewId = preview[@"preview_id"];
+    if (!validDrawingId(drawing) || !validId(previewId) || !validId(requestId)) return @"APPROVAL_MISMATCH";
+    FileDescriptor root(-1);
+    if (!openRuntime(runtime, root)) return @"APPROVAL_MISMATCH";
+    FileDescriptor approvals(openat(root.get(), "approvals", kDirectoryFlags));
+    const int directory = approvals.get();
+    if (directory < 0) return errno == ENOENT ? @"APPROVAL_REQUIRED" : @"APPROVAL_MISMATCH";
+    if (!privateDirectory(directory)) return @"APPROVAL_MISMATCH";
+
+    NSString* attempt = [previewId stringByAppendingString:@".native-attempt"];
+    NSString* nativePending = [drawing stringByAppendingString:@".native-pending"];
+    if (NSString* error = markerConflict(directory, attempt, @"APPROVAL_CONSUMED", @"APPROVAL_MISMATCH")) return error;
+    if (NSString* error = markerConflict(directory, nativePending, @"WRITE_CYCLE_PENDING", @"APPROVAL_MISMATCH")) return error;
+    NSString* ticketName = [previewId stringByAppendingString:@".json"];
+    struct stat ticketIdentity{};
+    bool missing = false;
+    NSData* ticketData = readPrivate(directory, ticketName.fileSystemRepresentation, 8192, ticketIdentity, missing);
+    if (!ticketData) return missing ? @"APPROVAL_REQUIRED" : @"APPROVAL_MISMATCH";
+    if (![[NSString alloc] initWithData:ticketData encoding:NSUTF8StringEncoding]) return @"APPROVAL_MISMATCH";
+    id ticket = [NSJSONSerialization JSONObjectWithData:ticketData options:0 error:nil];
+    uint64_t expires = 0;
+    if (![ticket isKindOfClass:NSDictionary.class] || !strictJsonFields(ticketData, true) ||
+        !approvalMatches(ticket, preview, expires) || !future(expires)) return @"APPROVAL_MISMATCH";
+
+    NSData* request = [[requestId stringByAppendingString:@"\n"] dataUsingEncoding:NSASCIIStringEncoding];
+    NSString* consumed = [previewId stringByAppendingString:@".consumed"];
+    NSString* pending = [drawing stringByAppendingString:@".pending"];
+    if (!markerMatches(directory, consumed, request) || !markerMatches(directory, pending, request) ||
+        !sameDirectory(root.get(), directory) || !future(expires)) return @"APPROVAL_MISMATCH";
+    if (!claim) return nil;
+
+    if (NSString* error = claimMarker(directory, attempt, request, @"APPROVAL_CONSUMED")) return error;
+    // Preserve the first marker if any later step cannot confirm a complete claim.
+    if (claimMarker(directory, nativePending, request, @"WRITE_CYCLE_PENDING")) return @"WRITE_RESULT_UNCONFIRMED";
+    struct stat sameTicket{};
+    if (!sameDirectory(root.get(), directory) ||
+        fstatat(directory, ticketName.fileSystemRepresentation, &sameTicket, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !sameApprovedFile(ticketIdentity, sameTicket) || !future(expires) ||
+        !markerMatches(directory, consumed, request) || !markerMatches(directory, pending, request) ||
+        !markerMatches(directory, attempt, request) || !markerMatches(directory, nativePending, request)) {
+        return @"WRITE_RESULT_UNCONFIRMED";
+    }
     return nil;
 }
 }

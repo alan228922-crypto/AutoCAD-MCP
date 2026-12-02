@@ -18,7 +18,8 @@ using DrawingLister = NSDictionary* (*)(NSString*, NSDictionary*);
 bool requestReady(const std::string& frame, bool endOfInput);
 std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWriter drawLine, DrawingLister list,
                   DrawingLister entity = nullptr, DrawingLister layers = nullptr,
-                  DrawingLister metadata = nullptr, DrawingLister approvals = nullptr);
+                  DrawingLister metadata = nullptr, DrawingLister approvals = nullptr,
+                  DrawingLister preview = nullptr, DrawingLister apply = nullptr);
 inline constexpr unsigned kLayerCursor = 32;
 inline constexpr unsigned kVertexCursor = 33;
 inline constexpr unsigned kRegistryCursor = 34;
@@ -27,12 +28,17 @@ struct ApprovedDrawing {
     NSString* path = nil;
     NSString* generation = nil;
     struct stat identity{};
+    NSString* sha256 = nil;
+    bool writesAllowed = false;
 };
 
 bool validDrawingId(id value);
 bool sameApprovedFile(const struct stat& a, const struct stat& b);
 NSString* readRegistry(NSString* runtime, NSDictionary** entries, NSString** generation);
 NSString* verifyApproved(NSString* runtime, NSString* drawingId, ApprovedDrawing& result);
+bool validLineArguments(NSDictionary* fields);
+NSString* checkNativeWriteCycle(NSString* runtime, NSString* drawingId);
+NSString* checkWriteApproval(NSString* runtime, NSDictionary* preview, NSString* requestId, bool claim);
 
 struct LiveScope {
     NSString* document;

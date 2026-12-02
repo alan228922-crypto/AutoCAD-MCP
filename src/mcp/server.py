@@ -39,6 +39,8 @@ CURSOR_INPUT = {"type": "string", "minLength": 1, "maxLength": 256}
 
 DRAWING_INPUT = {"type": "string", "pattern": r"^[a-z0-9][a-z0-9-]{0,47}$"}
 TOKEN_INPUT = {"type":"string", "minLength":32, "maxLength":32, "pattern":r"^[0-9a-f]{32}$"}
+LINE_INPUT = schema({"layer": {"type": "string", "minLength": 1, "maxLength": 255},
+                     "start_wcs": POINT, "end_wcs": POINT}, ("layer", "start_wcs", "end_wcs"))
 
 SCHEMAS = {
     "get_drawing_info": schema({"source": SOURCE, "drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT}),
@@ -55,6 +57,9 @@ SCHEMAS = {
                            "cursor": CURSOR_INPUT}, ("drawing_id",)),
     "list_approved_drawings": schema({"limit": PAGE_LIMIT, "cursor": CURSOR_INPUT}),
     "select_drawing": schema({"drawing_id": DRAWING_INPUT}, ("drawing_id",)),
+    "preview_operation": schema({"drawing_id": DRAWING_INPUT, "operation": {"const": "create_line"},
+                                 "arguments": LINE_INPUT}, ("drawing_id", "operation", "arguments")),
+    "apply_operation": schema({"drawing_id": DRAWING_INPUT, "preview_id": TOKEN_INPUT}, ("drawing_id", "preview_id")),
     "draw_line": schema({"target_dwg": {"type": "string"}, "space": {"const": "Model"},
                          "start_wcs": POINT, "end_wcs": POINT, "layer": {"const": "0"}},
                         ("target_dwg", "space", "start_wcs", "end_wcs", "layer")),
@@ -67,19 +72,38 @@ DESCRIPTIONS = {
     "list_layers": "List the live drawing's layers in ascending handle order.",
     "list_approved_drawings": "List operator-registered private DWG copies by ID.",
     "select_drawing": "Verify an already open approved DWG and return its live document identity.",
+    "preview_operation": "Read the active approved drawing and preview one Model Space LINE for operator review.",
+    "apply_operation": "Add the previewed Model Space LINE with a separate one-use operator approval.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
 
 class Refused(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, request_id=None):
         super().__init__(message)
         self.code = code
+        self.request_id = request_id
 
 
 def require(condition, code, message):
     if not condition:
         raise Refused(code, message)
+
+
+def normalized_line(arguments, code="INVALID_GEOMETRY"):
+    require(isinstance(arguments, dict) and set(arguments) == {"layer", "start_wcs", "end_wcs"},
+            code, "The LINE requires a layer, start and end.")
+    layer = arguments["layer"]
+    require(isinstance(layer, str) and 0 < len(layer) <= 255
+            and all(ord(c) >= 32 and ord(c) != 127 and not 0xD800 <= ord(c) <= 0xDFFF for c in layer),
+            code, "A valid LINE layer name is required.")
+    points = [arguments["start_wcs"], arguments["end_wcs"]]
+    require(all(isinstance(point, list) and len(point) == 3 and
+                all(type(value) in (int, float) and abs(value) <= 1e9 for value in point)
+                and point[2] == 0 for point in points)
+            and math.dist(*points) >= 1e-8, code, "LINE endpoints must be finite, distinct WCS XY points.")
+    start, end = ([float(value) if value else 0.0 for value in point] for point in points)
+    return {"layer": layer, "start_wcs": start, "end_wcs": end}
 
 
 def read_regular(path, limit, private=False):
@@ -180,6 +204,12 @@ def execute(tool, arguments, live, write):
                 "INVALID_GEOMETRY", "Finite, distinct WCS endpoints are required.")
         require(live and write, "WRITE_DISABLED", "DWG writing is disabled in this candidate launch.")
         return native(tool, arguments)
+    if tool == "apply_operation":
+        require(live and write, "WRITE_DISABLED", "DWG writing is disabled in this candidate launch.")
+        return native(tool, arguments)
+    if tool == "preview_operation":
+        require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
+        return native(tool, arguments | {"arguments": normalized_line(arguments["arguments"])})
     if "drawing_id" in arguments:
         require(re.fullmatch(DRAWING_INPUT["pattern"], arguments["drawing_id"]),
                 "INVALID_ARGUMENT", "Invalid drawing ID.")
@@ -230,7 +260,8 @@ async def serve(live, write):
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[
             types.Tool(name=name, description=DESCRIPTIONS[name], input_schema=definition,
-                       annotations=types.ToolAnnotations(read_only_hint=name != "draw_line", open_world_hint=False))
+                       annotations=types.ToolAnnotations(read_only_hint=name not in {"draw_line", "apply_operation"},
+                                                         open_world_hint=False))
             for name, definition in SCHEMAS.items()
         ])
 
@@ -241,6 +272,8 @@ async def serve(live, write):
             is_error = False
         except Refused as exc:
             value = {"code": exc.code, "message": str(exc)}
+            if exc.request_id is not None:
+                value["request_id"] = exc.request_id
         except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
             print(f"AutoCAD MCP tool error: {type(exc).__name__}: {exc}", file=sys.stderr)
             value = {"code": "OPERATION_ERROR", "message": "Operation could not be verified. Check server stderr."}

@@ -88,11 +88,17 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(transport.registry.RegistryError):
             transport.registry.verify(self.root, transport.registry.snapshot(self.root), "first")
 
+    def test_write_permission_is_explicit_per_enrolled_copy(self):
+        self.set_registry(self.entry(self.first) | {"writes_allowed": True}, self.entry(self.second))
+        catalogue = transport.registry.snapshot(self.root)
+        self.assertIs(catalogue.entries["first"]["writes_allowed"], True)
+        self.assertIs(catalogue.entries["second"]["writes_allowed"], False)
+
     def test_path_and_write_fields_rejected(self):
         for data in ({"drawing_id": "../file"}, {"drawing_id":"first","path":"/tmp/file.dwg"}):
             with self.assertRaises(server.Refused):
                 self.call("select_drawing", data)
-        self.set_registry(self.entry(self.first) | {"writes_allowed":True})
+        self.set_registry(self.entry(self.first) | {"writes_allowed":1})
         with self.assertRaises(transport.registry.RegistryError):
             transport.registry.snapshot(self.root)
         self.native.assert_not_called()

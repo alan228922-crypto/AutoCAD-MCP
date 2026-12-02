@@ -1,4 +1,4 @@
-"""Single approved write transport using the unchanged Python MCP server and socket exchange."""
+"""Live AutoCAD MCP transport with an opt-in path for approved writes."""
 import argparse
 import asyncio
 import importlib.util
