@@ -121,3 +121,17 @@ P2-B 待實機比對五種幾何、長折線、Paper／巢狀／擦除 Handle、
 - 兩案鎖定、提交與解鎖成功，交易與開啟物件歸零。人工 QSAVE 後，折線記錄一組、圓記錄三組符合目標的 beginSave → saveComplete，無 abortSave。圓最後一組發生在關閉時，前兩次保存的雜湊分別與當時的後續備份相符。以最後保存的 SHA 重新登錄為唯讀。圓的重開檢查中斷後改用新工作階段完成，無重送。
 - 兩案均由 150 增至 151，重開後原生 get_entity 與保存前讀回一致。Handle 僅在各自圖紙內識別。另存 AutoCAD 2018 DXF 與 P1B_Enumeration_Reference.dxf 嚴格比較，各保留 159 筆既有圖層及圖元記錄，Handle、Owner、指紋、區塊定義、紙空間一致，僅新增指定圖元。未豁免 VIEWPORT。
 - 私人證據在 `runtime/p3b_acceptance/{poly,circle}/`。保留一次性及週期標記，登錄恢復唯讀，Socket 關閉。P3-A Case A 的 2E 差異仍為 FAIL，交 P5。
+
+## P4 圖元編輯
+
+2026-12-28，`P4_PASS`。95/95 離線測試通過。ObjectARX 2027 x86_64 Release 位於 `build/p4/products/Release/WriteMVPBridge.bundle`，簽章驗證通過，執行檔 SHA-256 為 `e60ab00cf70ce49b749e72da15f6371c2a47e0fa7e03a5954c6ceb68002582f1`。沿用 P1-B 來源及獨立參考 DXF。兩份 0600 私人副本分別取得核准，核對同一文件、Revision、圖層與幾何後各執行一次 Apply。
+
+| Drawing ID | Model Space 操作 | Request ID | 嚴格 DXF |
+|---|---|---|---|
+| p4-move | LWPOLYLINE AF，READBACK_EN，WCS 位移 (20,100,0) mm | `70ed5b63ac8848b8a975267eabbc6b29` | 僅 AF 的三組 10/20 由 (0,70)、(3,75)、(6,70) 改為 (20,170)、(23,175)、(26,170) |
+| p4-layer | ARC C1，READBACK_EN → 中文-輪廓 | `2105ba4c04f344c089bb04c9261c3007` | 僅 C1 的 8 改為目標層，圓心 (0,105,0)、半徑 3、15° 至 145° 不變 |
+
+- 兩案均保留原 Handle、Owner 17 及 150 筆 Model 圖元，鎖定、編輯、提交、解鎖成功，交易及開啟物件歸零。人工 QSAVE 後，各觀測兩組符合目標的 beginSave → saveComplete，無 abortSave。各只有一筆 edit_attempt 與 edit_apply。按最後保存 SHA 唯讀登錄並重開，get_entity 與提交後讀回一致。
+- 唯讀另存整圖 AutoCAD 2018 DXF。依既有九位小數指紋，僅對基準目標圖元的指定群組碼計算預期值，不以 ezdxf 的 translate 重建預期圖元，避免引入基準沒有的 38 與 210/220/230。兩案各 158 筆其餘圖層及圖元記錄不變，獨立比對圖層表、區塊定義、紙空間通過。未套用 VIEWPORT 例外。
+- 四種曲線均通過原生平移 Preview。INSERT、缺失 Handle、同層及不存在圖層均實機拒絕。兩種操作的交易失敗與票據重放由離線模擬覆蓋，未在實機注入交易故障。平移重開時唯讀列舉曾收到不完整回應，恢復前景後成功，未重送寫入。
+- 原圖與模板 SHA 未變，登錄恢復唯讀，AutoCAD 已退出，Socket 已移除。驗收資料在私人 `runtime/p4_acceptance/{move,layer}/`，票據及週期標記保留。

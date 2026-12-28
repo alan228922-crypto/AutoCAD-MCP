@@ -83,3 +83,7 @@ P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4
 > 保持 C++／Python 產品程式及正式設定原樣。不得建置或載入 Bundle、啟動 AutoCAD、進行 DWG 寫入、啟用寫入、重建 Audit、另開工作樹或封存大量檔案。回報基線、測試與缺口，停在 P0-B。
 
 - **`P2_B_LIVE_ACCEPTANCE_PASS`**。已驗證雙端核准、原生幾何與圖層、跨副本身份失效，以及 legacy 讀取相容。Xref-dependent=true 仍為離線覆蓋。 [P2-B 實機驗收](ACCEPTANCE.md#p2-b-核准副本與原生實機驗收)
+
+## P4 編輯進度
+
+`P4_PASS`。依 Handle 平移與換層已通過兩份獨立 DWG 的交易、人工保存、重開及嚴格 DXF 核對。見 [P4 圖元編輯](ACCEPTANCE.md#p4-圖元編輯)。P3-A Case A 的 VIEWPORT 2E 仍留待 P5。

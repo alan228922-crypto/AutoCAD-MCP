@@ -492,6 +492,60 @@ def expire_previews(now, steady):
             del PREVIEWS[key]
 
 
+def validate_edit_preview(data, requested, args):
+    before, after = data["before"], data["after"]
+    keys = {"type", "handle", "owner_handle", "layer", "layer_handle", "points_wcs"}
+    server.require(isinstance(before, dict) and set(before) == keys | {"properties"}
+                   and isinstance(after, dict) and set(after) == keys
+                   and before["type"] in ("LINE", "LWPOLYLINE", "CIRCLE", "ARC")
+                   and after["type"] == before["type"]
+                   and after["owner_handle"] == before["owner_handle"] == data["model_owner_handle"]
+                   and after["handle"] == before["handle"] == args["handle"] == requested["handle"]
+                   and all(text_field(x["layer"]) and matches(HANDLE, x["layer_handle"]) for x in (before, after)),
+                   BAD_REPLY, "Edit identity differs from the requested Model Space entity.")
+    moving = data["operation"] == "move_entity"
+    if moving:
+        valid = (args == requested and before["layer"] == after["layer"]
+                 and before["layer_handle"] == after["layer_handle"])
+    else:
+        valid = (after["layer"] == args["layer"] and args["layer"].casefold() == requested["layer"].casefold()
+                 and before["layer"].casefold() != after["layer"].casefold()
+                 and before["layer_handle"] != after["layer_handle"])
+    server.require(valid, BAD_REPLY, "Unexpected edit layer or translation.")
+    delta = args.get("delta_wcs", [0, 0, 0])
+    points, moved = before["points_wcs"], after["points_wcs"]
+    server.require(all(isinstance(rows, list) and 1 <= len(rows) <= 24
+                       and all(vector(p, 3) and max(map(abs, p)) <= 1e9 and p[2] == 0 for p in rows)
+                       for rows in (points, moved))
+                   and moved == [[v + d for v, d in zip(p, delta)] for p in points]
+                   and (not moving or all(p != q for p, q in zip(points, moved))),
+                   BAD_REPLY, "Edit coordinates do not match the requested WCS change.")
+    props, kind = before["properties"], before["type"]
+    base = {"normal_wcs", "thickness"}
+    server.require(isinstance(props, dict) and base <= props.keys() and vector(props["normal_wcs"], 3)
+                   and props["normal_wcs"] == [0, 0, 1] and finite(props["thickness"]) and props["thickness"] == 0,
+                   BAD_REPLY, "Expected a planar entity.")
+    if kind == "LINE":
+        valid = set(props) == base and len(points) == 2 and all(math.dist(*row) >= 1e-8 for row in (points, moved))
+    elif kind == "LWPOLYLINE":
+        valid = (set(props) == base | {"closed", "segments", "elevation"}
+                 and type(props["closed"]) is bool and len(points) >= (3 if props["closed"] else 2)
+                 and finite(props["elevation"]) and props["elevation"] == 0
+                 and isinstance(props["segments"], list) and len(props["segments"]) == len(points)
+                 and all(vector(s, 3) and min(s[1:]) >= 0 for s in props["segments"])
+                 and all(math.dist(p, q) >= 1e-8 for row in (points, moved)
+                         for p, q in zip(row, row[1:] + (row[:1] if props["closed"] else []))))
+    else:
+        angles = {"start_rad_ocs", "end_rad_ocs", "sweep_rad"} if kind == "ARC" else set()
+        valid = (len(points) == 1 and set(props) == base | {"radius"} | angles
+                 and finite(props["radius"]) and 1e-8 <= props["radius"] <= 1e9
+                 and all(finite(props[k]) for k in angles)
+                 and (0 < props["sweep_rad"] <= math.tau if angles else
+                      all(props["radius"] <= 1e9 - abs(v) and abs(v) <= 1e9 - props["radius"]
+                          for row in (points, moved) for v in row[0][:2])))
+    server.require(valid, BAD_REPLY, "Invalid edit geometry or invariant properties.")
+
+
 def preview_operation(fields):
     drawing_id = fields["drawing_id"]
     server.require(registry.valid_id(drawing_id), "DRAWING_NOT_APPROVED", "Use an approved drawing ID.")
@@ -507,25 +561,30 @@ def preview_operation(fields):
                    and data["dwg_sha256"] == drawing.sha256 and data["registry_generation"] == generation
                    and matches(HANDLE, data["model_owner_handle"]) and matches(TOKEN, data["preview_id"])
                    and type(data["expires_at_unix"]) is int and now < data["expires_at_unix"] <= now + PREVIEW_TTL
-                   and data["operation"] == fields["operation"] and data["before"] is None
+                   and data["operation"] == fields["operation"]
                    and data["required_write_permission"] is True and data["valid"] is True,
                    BAD_REPLY, "Native preview identity or policy is malformed.")
     operation = fields["operation"]
     geometry = server.normalized_geometry(operation, data["arguments"], BAD_REPLY)
     requested = fields["arguments"]
     after = data["after"]
-    extra = {"type", "length"} if operation == "create_line" else {"type"}
-    server.require(geometry["layer"].casefold() == requested["layer"].casefold()
-                   and geometry == (requested | {"layer": geometry["layer"]})
-                   and isinstance(after, dict) and set(after) == set(geometry) | extra
-                   and after["type"] == server.CREATE_TYPES[operation]
-                   and server.normalized_geometry(operation, {k: after[k] for k in geometry}, BAD_REPLY) == geometry,
-                   BAD_REPLY, "Native preview differs from the requested geometry.")
-    if operation == "create_line":
-        server.require(finite(after["length"]) and math.isclose(after["length"],
-                       math.dist(geometry["start_wcs"], geometry["end_wcs"]), rel_tol=1e-12),
-                       BAD_REPLY, "Incorrect LINE length.")
+    if operation not in server.CREATE_TYPES:
+        validate_edit_preview(data, requested, geometry)
+    else:
+        server.require(data["before"] is None, BAD_REPLY, "Unexpected creation pre-state.")
+        extra = {"type", "length"} if operation == "create_line" else {"type"}
+        server.require(geometry["layer"].casefold() == requested["layer"].casefold()
+                       and geometry == (requested | {"layer": geometry["layer"]})
+                       and isinstance(after, dict) and set(after) == set(geometry) | extra
+                       and after["type"] == server.CREATE_TYPES[operation]
+                       and server.normalized_geometry(operation, {k: after[k] for k in geometry}, BAD_REPLY) == geometry,
+                       BAD_REPLY, "Native preview differs from the requested geometry.")
+        if operation == "create_line":
+            server.require(finite(after["length"]) and math.isclose(after["length"],
+                           math.dist(geometry["start_wcs"], geometry["end_wcs"]), rel_tol=1e-12),
+                           BAD_REPLY, "Incorrect LINE length.")
     expected = {k: data[k] for k in TICKET_FIELDS} | {"arguments": geometry}
+    expected.update(result_type=after["type"], result_layer=after["layer"])
     with PREVIEW_LOCK:
         steady = time.monotonic()
         expire_previews(now, steady)
@@ -652,7 +711,8 @@ def apply_operation(fields):
                        and data["drawing_id"] == drawing_id and data["document_token"] == expected["document_token"]
                        and type(data["revision"]) is int and expected["revision"] < data["revision"] < 2**64
                        and data["operation"] == expected["operation"] and matches(HANDLE, data["handle"])
-                       and data["type"] == server.CREATE_TYPES[expected["operation"]] and data["layer"] == expected["arguments"]["layer"]
+                       and data["type"] == expected["result_type"] and data["layer"] == expected["result_layer"]
+                       and ("handle" not in expected["arguments"] or data["handle"] == expected["arguments"]["handle"])
                        and data["saved"] is False and write_context(drawing_id) == (generation, drawing),
                        BAD_REPLY, "Native commit proof or the unsaved drawing baseline differs.")
     except Exception as exc:
@@ -665,6 +725,7 @@ APPLY_REFUSALS = {
     "ACTIVE_DRAWING_MISMATCH", "APPROVAL_CONSUMED", "APPROVAL_MISMATCH", "APPROVAL_REQUIRED",
     "CURSOR_STALE", "DOCUMENT_STALE", "DRAWING_BUSY", "DRAWING_IDENTITY_CHANGED",
     "DRAWING_NOT_APPROVED", "DRAWING_NOT_WRITABLE", "DRAWING_OPEN_NOT_VERIFIED", "DRAWING_STATE_UNAVAILABLE",
+    "ENTITY_NOT_EDITABLE", "ENTITY_NOT_FOUND", "ENTITY_OUTSIDE_MODEL", "INVALID_GEOMETRY",
     "INVALID_REGISTRY", "LAYER_NOT_USABLE", "MAIN_THREAD_REQUIRED", "MODEL_SPACE_UNAVAILABLE",
     "NO_ACTIVE_DRAWING", "PREVIEW_STALE", "REGISTRY_UNAVAILABLE", "TRANSACTION_FAILED",
     "UNSAFE_DRAWING_FILE", "UNSAFE_DRAWING_STATE", "WRITE_CYCLE_PENDING",

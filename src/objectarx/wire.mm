@@ -208,7 +208,14 @@ bool previewFits(NSString* identifier, NSDictionary* data) {
     return !frame.empty() && frame.size() <= kMaxFrame;
 }
 
-static bool validCreation(id operation, NSDictionary* fields) {
+static bool validOperation(id operation, NSDictionary* fields) {
+    if ([operation isEqual:@"move_entity"] || [operation isEqual:@"set_entity_layer"]) {
+        if (![fields isKindOfClass:NSDictionary.class] || fields.count != 2 ||
+            !validHandle(fields[@"handle"])) return false;
+        if ([operation isEqual:@"set_entity_layer"]) return validLayerName(fields[@"layer"]);
+        double delta[3];
+        return linePoint(fields[@"delta_wcs"], delta) && std::hypot(delta[0], delta[1]) >= 1e-8;
+    }
     if (![fields isKindOfClass:NSDictionary.class] || fields.count != 3 || !validLayerName(fields[@"layer"]) ||
         ![fields[@"layer"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return false;
     double start[3], end[3];
@@ -416,7 +423,7 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
             auto handler = previewing ? preview : apply;
             if (!handler) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
             if (!validDrawingId(fields[@"drawing_id"]) || fields.count != (previewing ? 3 : 2) ||
-                (previewing && !validCreation(fields[@"operation"], fields[@"arguments"])) ||
+                (previewing && !validOperation(fields[@"operation"], fields[@"arguments"])) ||
                 (applying && !validId(fields[@"preview_id"]))) {
                 return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
             }
@@ -560,14 +567,17 @@ bool unsignedNumber(id value, uint64_t& number) {
         decimal([value stringValue], number);
 }
 
-bool sameCreation(NSString* operation, NSDictionary* a, NSDictionary* b) {
-    if (!validCreation(operation, a) || !validCreation(operation, b) ||
-        [a[@"layer"] compare:b[@"layer"] options:NSLiteralSearch] != NSOrderedSame) return false;
+bool sameOperation(NSString* operation, NSDictionary* a, NSDictionary* b) {
+    if (!validOperation(operation, a) || !validOperation(operation, b) ||
+        (a[@"handle"] && ![a[@"handle"] isEqual:b[@"handle"]]) ||
+        (a[@"layer"] && [a[@"layer"] compare:b[@"layer"] options:NSLiteralSearch] != NSOrderedSame)) return false;
     auto samePoint = [](NSArray* lhs, NSArray* rhs) {
         for (NSUInteger i = 0; i < 3; ++i)
             if ([lhs[i] doubleValue] != [rhs[i] doubleValue]) return false;
         return true;
     };
+    if ([operation isEqual:@"set_entity_layer"]) return true;
+    if ([operation isEqual:@"move_entity"]) return samePoint(a[@"delta_wcs"], b[@"delta_wcs"]);
     if ([operation isEqual:@"create_circle"])
         return samePoint(a[@"center_wcs"], b[@"center_wcs"]) && [a[@"radius"] doubleValue] == [b[@"radius"] doubleValue];
     if ([operation isEqual:@"create_line"])
@@ -589,7 +599,7 @@ bool approvalMatches(NSDictionary* ticket, NSDictionary* preview, uint64_t& expi
     for (NSString* key in @[@"preview_id", @"drawing_id", @"document_token", @"dwg_sha256", @"operation"]) {
         if (![ticket[key] isEqual:preview[key]]) return false;
     }
-    return sameCreation(preview[@"operation"], ticket[@"arguments"], preview[@"arguments"]);
+    return sameOperation(preview[@"operation"], ticket[@"arguments"], preview[@"arguments"]);
 }
 
 bool future(uint64_t timestamp) {

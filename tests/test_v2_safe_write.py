@@ -196,6 +196,127 @@ class SafeWrite(unittest.TestCase):
                             {"layer": "0", "closed": True, "vertices_wcs": [[i, i%2, 0] for i in range(24)]},
                             {"closed": False})
 
+    def edit_data(self, kind="LINE", op="move_entity"):
+        args = {"handle": "AF"} | ({"delta_wcs": [10, -3, 0]} if op == "move_entity" else {"layer": "輪廓"})
+        self.creation = {"operation": op, "drawing_id": DRAWING_ID, "arguments": args}
+        props = {"normal_wcs": [0, 0, 1], "thickness": 0}
+        points = [[1, 2, 0]]
+        if kind in ("LINE", "LWPOLYLINE"):
+            points.append([3, 4, 0])
+            if kind == "LWPOLYLINE":
+                props.update(closed=False, segments=[[0.5, 1, 2], [0, 0, 0]], elevation=0)
+        else:
+            props["radius"] = 5
+            if kind == "ARC":
+                props.update(start_rad_ocs=0, end_rad_ocs=1, sweep_rad=1)
+        before = dict(type=kind, handle="AF", owner_handle="1", layer="0", layer_handle="10", points_wcs=points)
+        after = deepcopy(before)
+        if op == "move_entity":
+            after["points_wcs"] = [[x+10, y-3, z] for x, y, z in points]
+        else:
+            after.update(layer="輪廓", layer_handle="20")
+        return self.preview_data() | dict(operation=op, arguments=args, before=before | {"properties": props}, after=after)
+
+    def edit_preview(self, data):
+        with patch.object(self, "preview_data", return_value=data):
+            return self.execute("preview_operation", self.creation, write=False)
+
+    def test_edit_all_curves_and_reject_invalid_arguments(self):
+        for op in ("move_entity", "set_entity_layer"):
+            for kind in ("LINE", "CIRCLE", "ARC", "LWPOLYLINE"):
+                with patch.object(transport, "PREVIEWS", {}):
+                    data = self.edit_data(kind, op)
+                    self.assertEqual(self.edit_preview(data)["after"], data["after"])
+        for delta in ([0,0,0], [0,1,1], [1e-10,0,0], [True,1,0], [1e10,0,0], [float("nan"),0,0]):
+            with self.assertRaises(server.Refused):
+                server.normalized_geometry("move_entity", {"handle": "AF", "delta_wcs": delta})
+        for handle in ("0", "001", "-1", "ABCX", "1"*17):
+            self.refused("INVALID_ARGUMENT", "preview_operation", self.creation | {
+                "arguments": {"handle": handle, "layer": "0"}})
+        self.assertEqual(server.normalized_geometry("set_entity_layer", {"handle":"af", "layer":"0"})["handle"], "AF")
+
+    def test_edit_rejects_wrong_identity_plane_and_unexpected_changes(self):
+        for key, value in (("handle","B"), ("owner_handle","2"), ("type","INSERT"), ("layer","C"),
+                           ("points_wcs",[[11,-1,0],[13,1,1]]), ("points_wcs",[[11,-1,0],[14,1,0]])):
+            data = self.edit_data()
+            data["after"][key] = value
+            with patch.object(self, "preview_data", return_value=data):
+                self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        for kind, change in (("LINE", {"normal_wcs":[0,1,0]}), ("CIRCLE", {"radius":1e9}),
+                             ("ARC", {"sweep_rad":0}), ("LWPOLYLINE", {"segments":[[0,0,0]]})):
+            data = self.edit_data(kind)
+            data["before"]["properties"].update(change)
+            with patch.object(self, "preview_data", return_value=data):
+                self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        data = self.edit_data("ARC", "set_entity_layer")
+        data["after"]["points_wcs"][0][0] += 1
+        with patch.object(self, "preview_data", return_value=data):
+            self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        self.assert_no_apply()
+
+    def test_edit_preview_rejects_out_of_bounds_and_same_layer(self):
+        data = self.edit_data()
+        data["before"]["points_wcs"][0][0] = 1e9
+        data["after"]["points_wcs"][0][0] = 1e9 + 10
+        with patch.object(self, "preview_data", return_value=data):
+            self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        data = self.edit_data("CIRCLE", "set_entity_layer")
+        data["after"]["layer_handle"] = data["before"]["layer_handle"]
+        with patch.object(self, "preview_data", return_value=data):
+            self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        self.assert_no_apply()
+
+    def test_edit_stale_preview_and_cross_drawing_refused(self):
+        self.ticket(self.edit_preview(self.edit_data("ARC", "set_entity_layer")))
+        self.refused("PREVIEW_STALE", "apply_operation", APPLY | {"drawing_id": "other"})
+        self.assert_no_apply()
+        self.apply_error = "PREVIEW_STALE"
+        self.refused("PREVIEW_STALE", "apply_operation", APPLY)
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+
+    def test_edit_native_guard_refusals(self):
+        for op in ("move_entity", "set_entity_layer"):
+            self.edit_data(op=op)
+            for code in ("ENTITY_OUTSIDE_MODEL", "ENTITY_NOT_EDITABLE", "ENTITY_NOT_FOUND", "LAYER_NOT_USABLE"):
+                self.preview_error = code
+                self.refused(code, "preview_operation", self.creation)
+        self.assert_no_apply()
+
+    def check_edit_commit(self, op, kind):
+        data = self.edit_data(kind, op)
+        preview = self.edit_preview(data)
+        self.ticket(preview, {"arguments": data["arguments"] | {"handle":"B9"}})
+        self.refused("APPROVAL_MISMATCH", "apply_operation", APPLY)
+        self.assert_no_apply()
+        self.ticket(preview)
+        self.result_changes = dict(operation=op, type=kind, handle="AF", layer=data["after"]["layer"])
+        self.assertEqual(self.apply()["handle"], "AF")
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+
+    def test_move_commit(self):
+        self.check_edit_commit("move_entity", "LWPOLYLINE")
+
+    def test_layer_commit(self):
+        self.check_edit_commit("set_entity_layer", "ARC")
+
+    def test_edit_wrong_result_handle_unconfirmed(self):
+        self.ticket(self.edit_preview(self.edit_data()))
+        self.result_changes = dict(operation="move_entity", handle="A1")
+        self.refused("WRITE_RESULT_UNCONFIRMED", "apply_operation", APPLY)
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+
+    def test_move_transaction_abort(self):
+        self.ticket(self.edit_preview(self.edit_data()))
+        self.apply_error = "TRANSACTION_FAILED"
+        self.refused("TRANSACTION_FAILED", "apply_operation", APPLY)
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+
+    def test_layer_transaction_abort(self):
+        self.ticket(self.edit_preview(self.edit_data("CIRCLE", "set_entity_layer")))
+        self.apply_error = "TRANSACTION_FAILED"
+        self.refused("TRANSACTION_FAILED", "apply_operation", APPLY)
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+
     def test_apply_requires_operator_approval(self):
         self.preview()
         self.refused("APPROVAL_REQUIRED", "apply_operation", APPLY)

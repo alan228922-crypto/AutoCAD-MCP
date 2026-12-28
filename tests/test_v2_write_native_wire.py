@@ -104,10 +104,15 @@ class NativeWriteWire(unittest.TestCase):
         path.touch(mode=0o600)
         path.write_bytes(data)
 
-    def test_native_planar_geometry_and_ticket_binding(self):
+    def test_native_planar_geometry_edits_and_ticket_binding(self):
         circle = {"layer": "圓", "center_wcs": [1, 0, 0], "radius": 2.5}
         poly = {"layer": "線", "vertices_wcs": [[i, i%2, 0] for i in range(24)], "closed": True}
         for op, args, changed, invalid in (
+            ("move_entity", {"handle": "AF", "delta_wcs": [1,2,0]}, {"delta_wcs": [1,3,0]},
+             [{"delta_wcs": v} for v in ([0,0,0], [1,1,1], [1e-9,0,0], [True,0,0], [1e10,0,0])] +
+             [{"handle": "0"}, {"handle": "ZZ"}, {"layer": "0"}]),
+            ("set_entity_layer", {"handle":"B9", "layer":"測試"}, {"layer":"0"},
+             [{"layer": ""}, {"layer": True}, {"handle": "01"}, {"handle": "B9", "space":"Paper"}]),
             ("create_circle", circle, {"radius": 2}, [{"radius": n} for n in (0, True, 1e-9, 1e9)] +
              [{"center_wcs": [0, 0, 1]}, {"normal": [0, 0, 1]}]),
             ("create_lwpolyline", poly, {"closed": False}, [

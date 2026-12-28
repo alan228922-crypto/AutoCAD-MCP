@@ -44,7 +44,10 @@ LINE_INPUT = schema({"layer": {"type": "string", "minLength": 1, "maxLength": 25
 
 LAYER_INPUT = LINE_INPUT["properties"]["layer"]
 CREATE_TYPES = {"create_line": "LINE", "create_circle": "CIRCLE", "create_lwpolyline": "LWPOLYLINE"}
-CREATE_INPUTS = {
+EDIT_HANDLE = {"type": "string", "pattern": "^[1-9A-Fa-f][0-9A-Fa-f]{0,15}$"}
+OPERATION_INPUTS = {
+    "move_entity": schema({"handle": EDIT_HANDLE, "delta_wcs": POINT}, ("handle", "delta_wcs")),
+    "set_entity_layer": schema({"handle": EDIT_HANDLE, "layer": LAYER_INPUT}, ("handle", "layer")),
     "create_line": LINE_INPUT,
     "create_circle": schema({"layer": LAYER_INPUT, "center_wcs": POINT,
                              "radius": {"type": "number", "minimum": 1e-8, "maximum": 1e9}},
@@ -53,10 +56,10 @@ CREATE_INPUTS = {
                                  "vertices_wcs": {"type": "array", "items": POINT, "minItems": 2, "maxItems": 24}},
                                 ("layer", "vertices_wcs", "closed")),
 }
-PREVIEW_INPUT = schema({"drawing_id": DRAWING_INPUT, "operation": {"enum": list(CREATE_TYPES)},
+PREVIEW_INPUT = schema({"drawing_id": DRAWING_INPUT, "operation": {"enum": list(OPERATION_INPUTS)},
                         "arguments": {"type": "object"}}, ("drawing_id", "operation", "arguments"))
 PREVIEW_INPUT["oneOf"] = [{"properties": {"operation": {"const": op}, "arguments": spec}}
-                          for op, spec in CREATE_INPUTS.items()]
+                          for op, spec in OPERATION_INPUTS.items()]
 
 SCHEMAS = {
     "get_drawing_info": schema({"source": SOURCE, "drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT}),
@@ -88,7 +91,7 @@ DESCRIPTIONS = {
     "list_approved_drawings": "List operator-registered private DWG copies by ID.",
     "select_drawing": "Verify an already open approved DWG and return its live document identity.",
     "preview_operation": "Read the active approved drawing and preview one Model Space entity for operator review.",
-    "apply_operation": "Add the previewed Model Space entity with a separate one-use operator approval.",
+    "apply_operation": "Apply the previewed Model Space change with a separate one-use operator approval.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
@@ -106,12 +109,8 @@ def require(condition, code, message):
 
 
 def normalized_geometry(operation, arguments, code="INVALID_GEOMETRY"):
-    require(operation in CREATE_INPUTS and isinstance(arguments, dict)
-            and set(arguments) == set(CREATE_INPUTS[operation]["required"]), code, "Unexpected creation fields.")
-    layer = arguments["layer"]
-    require(isinstance(layer, str) and 0 < len(layer) <= 255
-            and all(ord(c) >= 32 and ord(c) != 127 and not 0xD800 <= ord(c) <= 0xDFFF for c in layer),
-            code, "A valid layer name is required.")
+    require(operation in OPERATION_INPUTS and isinstance(arguments, dict)
+            and set(arguments) == set(OPERATION_INPUTS[operation]["required"]), code, "Unexpected operation fields.")
 
     def xy(point):
         require(isinstance(point, list) and len(point) == 3 and
@@ -119,6 +118,21 @@ def normalized_geometry(operation, arguments, code="INVALID_GEOMETRY"):
                 code, "Expected bounded finite WCS XY points.")
         return [float(v) if v else 0.0 for v in point]
 
+    if operation not in CREATE_TYPES:
+        handle = arguments["handle"]
+        require(isinstance(handle, str) and re.fullmatch(EDIT_HANDLE["pattern"], handle), code, "Invalid Handle.")
+        if operation == "move_entity":
+            delta = xy(arguments["delta_wcs"])
+            require(math.hypot(*delta) >= 1e-8, code, "A nonzero WCS translation is required.")
+            return {"handle": handle.upper(), "delta_wcs": delta}
+
+    layer = arguments["layer"]
+    require(isinstance(layer, str) and 0 < len(layer) <= 255
+            and all(ord(c) >= 32 and ord(c) != 127 and not 0xD800 <= ord(c) <= 0xDFFF for c in layer),
+            code, "A valid layer name is required.")
+
+    if operation == "set_entity_layer":
+        return {"handle": handle.upper(), "layer": layer}
     if operation == "create_circle":
         center, radius = xy(arguments["center_wcs"]), arguments["radius"]
         require(type(radius) in (int, float) and 1e-8 <= radius <= 1e9
