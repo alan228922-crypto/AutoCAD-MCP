@@ -42,6 +42,22 @@ TOKEN_INPUT = {"type":"string", "minLength":32, "maxLength":32, "pattern":r"^[0-
 LINE_INPUT = schema({"layer": {"type": "string", "minLength": 1, "maxLength": 255},
                      "start_wcs": POINT, "end_wcs": POINT}, ("layer", "start_wcs", "end_wcs"))
 
+LAYER_INPUT = LINE_INPUT["properties"]["layer"]
+CREATE_TYPES = {"create_line": "LINE", "create_circle": "CIRCLE", "create_lwpolyline": "LWPOLYLINE"}
+CREATE_INPUTS = {
+    "create_line": LINE_INPUT,
+    "create_circle": schema({"layer": LAYER_INPUT, "center_wcs": POINT,
+                             "radius": {"type": "number", "minimum": 1e-8, "maximum": 1e9}},
+                            ("layer", "center_wcs", "radius")),
+    "create_lwpolyline": schema({"layer": LAYER_INPUT, "closed": {"type": "boolean"},
+                                 "vertices_wcs": {"type": "array", "items": POINT, "minItems": 2, "maxItems": 24}},
+                                ("layer", "vertices_wcs", "closed")),
+}
+PREVIEW_INPUT = schema({"drawing_id": DRAWING_INPUT, "operation": {"enum": list(CREATE_TYPES)},
+                        "arguments": {"type": "object"}}, ("drawing_id", "operation", "arguments"))
+PREVIEW_INPUT["oneOf"] = [{"properties": {"operation": {"const": op}, "arguments": spec}}
+                          for op, spec in CREATE_INPUTS.items()]
+
 SCHEMAS = {
     "get_drawing_info": schema({"source": SOURCE, "drawing_id": DRAWING_INPUT, "document_token": TOKEN_INPUT}),
     "list_entities": schema({"source": SOURCE, "layout": LAYOUT,
@@ -57,8 +73,7 @@ SCHEMAS = {
                            "cursor": CURSOR_INPUT}, ("drawing_id",)),
     "list_approved_drawings": schema({"limit": PAGE_LIMIT, "cursor": CURSOR_INPUT}),
     "select_drawing": schema({"drawing_id": DRAWING_INPUT}, ("drawing_id",)),
-    "preview_operation": schema({"drawing_id": DRAWING_INPUT, "operation": {"const": "create_line"},
-                                 "arguments": LINE_INPUT}, ("drawing_id", "operation", "arguments")),
+    "preview_operation": PREVIEW_INPUT,
     "apply_operation": schema({"drawing_id": DRAWING_INPUT, "preview_id": TOKEN_INPUT}, ("drawing_id", "preview_id")),
     "draw_line": schema({"target_dwg": {"type": "string"}, "space": {"const": "Model"},
                          "start_wcs": POINT, "end_wcs": POINT, "layer": {"const": "0"}},
@@ -72,8 +87,8 @@ DESCRIPTIONS = {
     "list_layers": "List the live drawing's layers in ascending handle order.",
     "list_approved_drawings": "List operator-registered private DWG copies by ID.",
     "select_drawing": "Verify an already open approved DWG and return its live document identity.",
-    "preview_operation": "Read the active approved drawing and preview one Model Space LINE for operator review.",
-    "apply_operation": "Add the previewed Model Space LINE with a separate one-use operator approval.",
+    "preview_operation": "Read the active approved drawing and preview one Model Space entity for operator review.",
+    "apply_operation": "Add the previewed Model Space entity with a separate one-use operator approval.",
     "draw_line": "Add one unsaved WCS LINE to the isolated active DWG only with separately issued one-use approval.",
 }
 
@@ -90,20 +105,38 @@ def require(condition, code, message):
         raise Refused(code, message)
 
 
-def normalized_line(arguments, code="INVALID_GEOMETRY"):
-    require(isinstance(arguments, dict) and set(arguments) == {"layer", "start_wcs", "end_wcs"},
-            code, "The LINE requires a layer, start and end.")
+def normalized_geometry(operation, arguments, code="INVALID_GEOMETRY"):
+    require(operation in CREATE_INPUTS and isinstance(arguments, dict)
+            and set(arguments) == set(CREATE_INPUTS[operation]["required"]), code, "Unexpected creation fields.")
     layer = arguments["layer"]
     require(isinstance(layer, str) and 0 < len(layer) <= 255
             and all(ord(c) >= 32 and ord(c) != 127 and not 0xD800 <= ord(c) <= 0xDFFF for c in layer),
-            code, "A valid LINE layer name is required.")
-    points = [arguments["start_wcs"], arguments["end_wcs"]]
-    require(all(isinstance(point, list) and len(point) == 3 and
-                all(type(value) in (int, float) and abs(value) <= 1e9 for value in point)
-                and point[2] == 0 for point in points)
-            and math.dist(*points) >= 1e-8, code, "LINE endpoints must be finite, distinct WCS XY points.")
-    start, end = ([float(value) if value else 0.0 for value in point] for point in points)
-    return {"layer": layer, "start_wcs": start, "end_wcs": end}
+            code, "A valid layer name is required.")
+
+    def xy(point):
+        require(isinstance(point, list) and len(point) == 3 and
+                all(type(v) in (int, float) and abs(v) <= 1e9 for v in point) and point[2] == 0,
+                code, "Expected bounded finite WCS XY points.")
+        return [float(v) if v else 0.0 for v in point]
+
+    if operation == "create_circle":
+        center, radius = xy(arguments["center_wcs"]), arguments["radius"]
+        require(type(radius) in (int, float) and 1e-8 <= radius <= 1e9
+                and all(radius <= 1e9 - abs(v) and abs(v) <= 1e9 - radius for v in center[:2]),
+                code, "Circle exceeds the permitted XY bounds.")
+        return {"layer": layer, "center_wcs": center, "radius": float(radius)}
+    if operation == "create_line":
+        start, end = xy(arguments["start_wcs"]), xy(arguments["end_wcs"])
+        require(math.dist(start, end) >= 1e-8, code, "LINE endpoints must be distinct.")
+        return {"layer": layer, "start_wcs": start, "end_wcs": end}
+    vertices, closed = arguments["vertices_wcs"], arguments["closed"]
+    require(type(closed) is bool and isinstance(vertices, list) and (3 if closed else 2) <= len(vertices) <= 24,
+            code, "Invalid vertex count or closure flag.")
+    points = [xy(v) for v in vertices]
+    require(all(math.dist(a, b) >= 1e-8 for a, b in zip(points, points[1:]))
+            and points[0] != points[-1] and (not closed or math.dist(points[0], points[-1]) >= 1e-8),
+            code, "Short segment or repeated closing point.")
+    return {"layer": layer, "vertices_wcs": points, "closed": closed}
 
 
 def read_regular(path, limit, private=False):
@@ -209,7 +242,7 @@ def execute(tool, arguments, live, write):
         return native(tool, arguments)
     if tool == "preview_operation":
         require(live, "LIVE_DISABLED", "Live AutoCAD requires the separately authorized launch.")
-        return native(tool, arguments | {"arguments": normalized_line(arguments["arguments"])})
+        return native(tool, arguments | {"arguments": normalized_geometry(arguments["operation"], arguments["arguments"])})
     if "drawing_id" in arguments:
         require(re.fullmatch(DRAWING_INPUT["pattern"], arguments["drawing_id"]),
                 "INVALID_ARGUMENT", "Invalid drawing ID.")

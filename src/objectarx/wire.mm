@@ -203,12 +203,39 @@ bool validLayerName(id value) {
            [value rangeOfString:@"\x7f"].location == NSNotFound;
 }
 
-bool validLineArguments(NSDictionary* fields) {
+bool previewFits(NSString* identifier, NSDictionary* data) {
+    const auto frame = envelope(identifier, true, data);
+    return !frame.empty() && frame.size() <= kMaxFrame;
+}
+
+static bool validCreation(id operation, NSDictionary* fields) {
     if (![fields isKindOfClass:NSDictionary.class] || fields.count != 3 || !validLayerName(fields[@"layer"]) ||
         ![fields[@"layer"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return false;
     double start[3], end[3];
-    return linePoint(fields[@"start_wcs"], start) && linePoint(fields[@"end_wcs"], end) &&
-        std::hypot(start[0] - end[0], start[1] - end[1]) >= 1e-8;
+    if ([operation isEqual:@"create_line"])
+        return linePoint(fields[@"start_wcs"], start) && linePoint(fields[@"end_wcs"], end) &&
+               std::hypot(start[0] - end[0], start[1] - end[1]) >= 1e-8;
+    if ([operation isEqual:@"create_circle"]) {
+        id radius = fields[@"radius"];
+        if (!linePoint(fields[@"center_wcs"], start) || ![radius isKindOfClass:NSNumber.class] ||
+            strictBoolean(radius)) return false;
+        const double r = [radius doubleValue];
+        return r >= 1e-8 && r <= 1e9 && r <= 1e9 - std::abs(start[0]) && r <= 1e9 - std::abs(start[1]) &&
+               std::abs(start[0]) <= 1e9 - r && std::abs(start[1]) <= 1e9 - r;
+    }
+    NSArray* vertices = fields[@"vertices_wcs"];
+    if (![operation isEqual:@"create_lwpolyline"] || !strictBoolean(fields[@"closed"]) ||
+        ![vertices isKindOfClass:NSArray.class]) return false;
+    const bool closed = [fields[@"closed"] boolValue];
+    if (vertices.count < (closed ? 3 : 2) || vertices.count > 24 || !linePoint(vertices[0], start)) return false;
+    double x = start[0], y = start[1];
+    for (NSUInteger i = 1; i < vertices.count; ++i) {
+        if (!linePoint(vertices[i], end) || std::hypot(end[0] - x, end[1] - y) < 1e-8) return false;
+        x = end[0];
+        y = end[1];
+    }
+    const double gap = std::hypot(start[0] - x, start[1] - y);
+    return closed ? gap >= 1e-8 : gap > 0;
 }
 
 unsigned liveFilter(NSArray* types) {
@@ -389,7 +416,7 @@ std::string reply(const std::string& frame, DrawingReader readDrawing, DrawingWr
             auto handler = previewing ? preview : apply;
             if (!handler) return envelope(identifier, false, @{@"error": @"METHOD_NOT_ALLOWED"});
             if (!validDrawingId(fields[@"drawing_id"]) || fields.count != (previewing ? 3 : 2) ||
-                (previewing && (![fields[@"operation"] isEqual:@"create_line"] || !validLineArguments(fields[@"arguments"]))) ||
+                (previewing && !validCreation(fields[@"operation"], fields[@"arguments"])) ||
                 (applying && !validId(fields[@"preview_id"]))) {
                 return envelope(identifier, false, @{@"error": @"INVALID_ARGUMENT"});
             }
@@ -533,14 +560,22 @@ bool unsignedNumber(id value, uint64_t& number) {
         decimal([value stringValue], number);
 }
 
-bool sameLineArguments(NSDictionary* a, NSDictionary* b) {
-    if (!validLineArguments(a) || !validLineArguments(b) ||
+bool sameCreation(NSString* operation, NSDictionary* a, NSDictionary* b) {
+    if (!validCreation(operation, a) || !validCreation(operation, b) ||
         [a[@"layer"] compare:b[@"layer"] options:NSLiteralSearch] != NSOrderedSame) return false;
-    for (NSString* key in @[@"start_wcs", @"end_wcs"]) {
-        for (NSUInteger i = 0; i < 3; ++i) {
-            if ([a[key][i] doubleValue] != [b[key][i] doubleValue]) return false;
-        }
-    }
+    auto samePoint = [](NSArray* lhs, NSArray* rhs) {
+        for (NSUInteger i = 0; i < 3; ++i)
+            if ([lhs[i] doubleValue] != [rhs[i] doubleValue]) return false;
+        return true;
+    };
+    if ([operation isEqual:@"create_circle"])
+        return samePoint(a[@"center_wcs"], b[@"center_wcs"]) && [a[@"radius"] doubleValue] == [b[@"radius"] doubleValue];
+    if ([operation isEqual:@"create_line"])
+        return samePoint(a[@"start_wcs"], b[@"start_wcs"]) && samePoint(a[@"end_wcs"], b[@"end_wcs"]);
+    NSArray *lhs = a[@"vertices_wcs"], *rhs = b[@"vertices_wcs"];
+    if (lhs.count != rhs.count || ![a[@"closed"] isEqual:b[@"closed"]]) return false;
+    for (NSUInteger i = 0; i < lhs.count; ++i)
+        if (!samePoint(lhs[i], rhs[i])) return false;
     return true;
 }
 
@@ -550,12 +585,11 @@ bool approvalMatches(NSDictionary* ticket, NSDictionary* preview, uint64_t& expi
         !unsignedNumber(preview[@"revision"], expectedRevision) || revision != expectedRevision ||
         !unsignedNumber(ticket[@"expires_at_unix"], expires) ||
         !unsignedNumber(preview[@"expires_at_unix"], previewExpires) || expires > previewExpires ||
-        !validId(preview[@"document_token"]) || !validDigest(preview[@"dwg_sha256"]) ||
-        ![preview[@"operation"] isEqual:@"create_line"]) return false;
+        !validId(preview[@"document_token"]) || !validDigest(preview[@"dwg_sha256"])) return false;
     for (NSString* key in @[@"preview_id", @"drawing_id", @"document_token", @"dwg_sha256", @"operation"]) {
         if (![ticket[key] isEqual:preview[key]]) return false;
     }
-    return sameLineArguments(ticket[@"arguments"], preview[@"arguments"]);
+    return sameCreation(preview[@"operation"], ticket[@"arguments"], preview[@"arguments"]);
 }
 
 bool future(uint64_t timestamp) {

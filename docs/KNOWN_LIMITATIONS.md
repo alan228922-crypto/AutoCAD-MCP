@@ -13,4 +13,4 @@
 P1-B 實測原生閒置讀取、Busy 拒絕與 revision 失效。開檔模態曾在 Python 端 5 秒逾時，P2-B 的 Save As 模態同樣可能在約 5 秒後逾時。一次 AX 點選圖紙頁籤後也觀測到逾時，正常恢復焦點後可再讀取。AutoCAD 文件切換快捷鍵已成功完成實測。P1-B 亦觀測到 AutoCAD 未計畫保存受控副本，最終已還原空白 runtime。 [P1-B 實機驗收](ACCEPTANCE.md#p1-b-實機驗收)
 
 
-P3-A 的 v2 候選只支援 `create_line`。回覆 `saved:false` 表示交易已提交至記憶體，持久性須由人工 QSAVE、保存事件、重開與獨立 DXF 核對。遭遇逾時、結果不明或部分核准標記時應保留證據，該副本維持封鎖。 [P3-A 驗收](ACCEPTANCE.md#p3-a-line-寫入驗收)
+P3-B 支援 LINE、無弧零寬 LWPOLYLINE（最多 24 點）與 CIRCLE 的 WCS XY 平面新增。Case A 紙空間 VIEWPORT 2E 的嚴格比對維持 FAIL，列入 P5。回覆 `saved:false` 表示交易已提交至記憶體，持久性須由人工 QSAVE、保存事件、重開與獨立 DXF 核對。遭遇逾時、結果不明或部分核准標記時應保留證據，該副本維持封鎖。 [P3-A 驗收](ACCEPTANCE.md#p3-a-line-寫入驗收)

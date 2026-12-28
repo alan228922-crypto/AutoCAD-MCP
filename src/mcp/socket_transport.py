@@ -510,17 +510,22 @@ def preview_operation(fields):
                    and data["operation"] == fields["operation"] and data["before"] is None
                    and data["required_write_permission"] is True and data["valid"] is True,
                    BAD_REPLY, "Native preview identity or policy is malformed.")
-    line = server.normalized_line(data["arguments"], BAD_REPLY)
+    operation = fields["operation"]
+    geometry = server.normalized_geometry(operation, data["arguments"], BAD_REPLY)
     requested = fields["arguments"]
     after = data["after"]
-    server.require(line["layer"].casefold() == requested["layer"].casefold()
-                   and all(line[k] == requested[k] for k in ("start_wcs", "end_wcs"))
-                   and isinstance(after, dict) and set(after) == set(line) | {"type", "length"}
-                   and after["type"] == "LINE" and finite(after["length"])
-                   and math.isclose(after["length"], math.dist(line["start_wcs"], line["end_wcs"]), rel_tol=1e-12)
-                   and server.normalized_line({k: after[k] for k in line}, BAD_REPLY) == line,
-                   BAD_REPLY, "Native preview geometry differs from the requested LINE.")
-    expected = {k: data[k] for k in TICKET_FIELDS} | {"arguments": line}
+    extra = {"type", "length"} if operation == "create_line" else {"type"}
+    server.require(geometry["layer"].casefold() == requested["layer"].casefold()
+                   and geometry == (requested | {"layer": geometry["layer"]})
+                   and isinstance(after, dict) and set(after) == set(geometry) | extra
+                   and after["type"] == server.CREATE_TYPES[operation]
+                   and server.normalized_geometry(operation, {k: after[k] for k in geometry}, BAD_REPLY) == geometry,
+                   BAD_REPLY, "Native preview differs from the requested geometry.")
+    if operation == "create_line":
+        server.require(finite(after["length"]) and math.isclose(after["length"],
+                       math.dist(geometry["start_wcs"], geometry["end_wcs"]), rel_tol=1e-12),
+                       BAD_REPLY, "Incorrect LINE length.")
+    expected = {k: data[k] for k in TICKET_FIELDS} | {"arguments": geometry}
     with PREVIEW_LOCK:
         steady = time.monotonic()
         expire_previews(now, steady)
@@ -577,8 +582,8 @@ def consume_write_approval(directory, expected, request_id):
                    and type(ticket["revision"]) is int and type(ticket["expires_at_unix"]) is int
                    and time.time() < ticket["expires_at_unix"] <= expected["expires_at_unix"]
                    and all(ticket[k] == expected[k] for k in TICKET_FIELDS - {"arguments", "expires_at_unix"})
-                   and server.normalized_line(ticket["arguments"], code) == expected["arguments"],
-                   code, "The approval does not bind the exact unexpired LINE preview.")
+                   and server.normalized_geometry(expected["operation"], ticket["arguments"], code) == expected["arguments"],
+                   code, "The approval does not bind the exact unexpired preview.")
     try:
         create_marker(directory, pending, request_id)
     except FileExistsError as exc:
@@ -647,7 +652,7 @@ def apply_operation(fields):
                        and data["drawing_id"] == drawing_id and data["document_token"] == expected["document_token"]
                        and type(data["revision"]) is int and expected["revision"] < data["revision"] < 2**64
                        and data["operation"] == expected["operation"] and matches(HANDLE, data["handle"])
-                       and data["type"] == "LINE" and data["layer"] == expected["arguments"]["layer"]
+                       and data["type"] == server.CREATE_TYPES[expected["operation"]] and data["layer"] == expected["arguments"]["layer"]
                        and data["saved"] is False and write_context(drawing_id) == (generation, drawing),
                        BAD_REPLY, "Native commit proof or the unsaved drawing baseline differs.")
     except Exception as exc:

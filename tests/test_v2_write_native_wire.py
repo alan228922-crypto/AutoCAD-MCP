@@ -104,6 +104,39 @@ class NativeWriteWire(unittest.TestCase):
         path.touch(mode=0o600)
         path.write_bytes(data)
 
+    def test_native_planar_geometry_and_ticket_binding(self):
+        circle = {"layer": "圓", "center_wcs": [1, 0, 0], "radius": 2.5}
+        poly = {"layer": "線", "vertices_wcs": [[i, i%2, 0] for i in range(24)], "closed": True}
+        for op, args, changed, invalid in (
+            ("create_circle", circle, {"radius": 2}, [{"radius": n} for n in (0, True, 1e-9, 1e9)] +
+             [{"center_wcs": [0, 0, 1]}, {"normal": [0, 0, 1]}]),
+            ("create_lwpolyline", poly, {"closed": False}, [
+                {"closed": 1}, {"vertices_wcs": poly["vertices_wcs"][:2]},
+                {"vertices_wcs": poly["vertices_wcs"] + [[25, 0, 0]]},
+                {"vertices_wcs": [[0,0,0], [1,0,0], [0,0,0]]},
+                {"vertices_wcs": [[0,0,0], [1e-9,0,0], [2,0,0]]},
+                {"vertices_wcs": [[0,0,0], [1,0,1], [2,0,0]]}])):
+            params = {"operation": op, "drawing_id": DRAWING, "arguments": args}
+            for update in [{}, changed] + invalid:
+                fields = params | {"arguments": args | update}
+                response = json.loads(self.invoke(frame(self.request("preview_operation", fields))))
+                self.assertEqual(response["data"], {"error": "INVALID_ARGUMENT"} if update in invalid else fields)
+            with tempfile.TemporaryDirectory() as directory:
+                runtime = Path(directory).resolve()
+                approvals = runtime / "approvals"
+                approvals.mkdir(mode=0o700)
+                for name in (PREVIEW + ".consumed", DRAWING + ".pending"):
+                    self.private_file(approvals / name, (REQUEST_ID + "\n").encode())
+                ticket = approvals / (PREVIEW + ".json")
+                match = params | {"preview_id": PREVIEW, "document_token": "b"*32, "revision": 7,
+                                  "dwg_sha256": "c"*64, "expires_at_unix": int(time.time())+120}
+                payload = json.dumps(match).encode()
+                self.private_file(ticket, json.dumps(match | {"arguments": args | changed}).encode())
+                self.assertEqual(self.invoke(payload, runtime, "claim"), b"APPROVAL_MISMATCH")
+                self.private_file(ticket, payload)
+                self.assertEqual(self.invoke(payload, runtime, "claim"), b"OK")
+                self.assertEqual(self.invoke(payload, runtime, "claim"), b"APPROVAL_CONSUMED")
+
     def test_native_claim_requires_ticket_and_both_markers_and_refuses_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory).resolve()

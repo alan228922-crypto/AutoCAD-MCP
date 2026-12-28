@@ -77,9 +77,9 @@ python3.13 -m venv .venv
 
 先載入 Bridge，再由操作者在 AutoCAD 手動開啟該副本並設為 active，建議以 AutoCAD 的唯讀模式開啟。以 `list_approved_drawings` 查目錄，再用 `select_drawing` 取得圖紙身份。每次傳入明確 `drawing_id`，可同時帶回 `document_token` 驗證文件世代。目錄更新或磁碟檔替換後應重跑核准流程並重開圖紙。P2 隔離期間一律以唯讀啟動，結束時關閉驗收圖紙並退出 AutoCAD。
 
-## 一次性 LINE 寫入
+## 一次性 2D 圖元新增
 
-由操作者比較獨立副本與可信來源的 SHA-256，再執行 `.venv/bin/python -I -B config/prepare_runtime.py --register-write <drawing_id> <sha256>`。掛載新登錄世代後，先載入 Bridge，再手動以可寫模式打開該副本。正式設定預設唯讀。隔離設定才可加入 `--enable-write` 和 `apply_operation`。同一 MCP 行程先呼叫 `preview_operation`，核對圖紙、圖層、起終點及長度。
+由操作者比較獨立副本與可信來源的 SHA-256，再執行 `.venv/bin/python -I -B config/prepare_runtime.py --register-write <drawing_id> <sha256>`。掛載新登錄世代後，先載入 Bridge，再手動以可寫模式打開該副本。正式設定預設唯讀。隔離設定才可加入 `--enable-write` 和 `apply_operation`。同一 MCP 行程先呼叫 `preview_operation`，核對圖紙、圖層及操作。LINE 核對起終點與長度，LWPOLYLINE 核對有序頂點及 closed，CIRCLE 核對圓心與半徑。折線不重複首點。
 
 操作者以 0600 和排他建立的方式在 `runtime/approvals/<preview_id>.json` 寫入 `preview_id,drawing_id,document_token,revision,dwg_sha256,operation,arguments,expires_at_unix`，有效期上限為 Preview 的到期時間。票據中的圖層名採原生 Preview 回傳值。核准後呼叫一次 `apply_operation`。核對回傳 Handle、唯讀讀回與 `qsave-diagnostics.jsonl` 中同一 Request ID 的提交和解鎖，再由操作者執行 QSAVE。
 

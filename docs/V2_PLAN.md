@@ -68,9 +68,9 @@ P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4
 - **`P1_B_LIVE_ACCEPTANCE_PASS`**。正式 Codex Extension 完成空白及非空白原生唯讀驗收。非空白圖共 12 頁、150 個唯一 Handle，與獨立參考資料零差異。Cursor／Revision 驗收及 runtime 還原均已完成。 [完整證據與 UI 限制](ACCEPTANCE.md#p1-b-實機驗收)
 - **`P2_A_IMPLEMENTATION_PASS`**。原生 Handle 詳情和圖層分頁已通過離線與 Release 驗收。圖層快取每個文件世代／revision 最多掃描 4096 層，同一輪共用已讀線型名稱。首輪掃描在主執行緒完成，P2-B 須量測大圖層表的冷啟延遲並驗證實際幾何、依賴圖層與文件隔離。 [P2-A 驗收](ACCEPTANCE.md#p2-a-離線與-release-build)
 
-## P3-A LINE 寫入進度
+## P3 寫入進度
 
-Preview、雙端核准與一次性 Apply 已進入獨立 x86_64 Release 候選。實機寫入及持久性狀態以驗收紀錄為準。 [P3-A 驗收](ACCEPTANCE.md#p3-a-line-寫入驗收)
+三種新增共用 Preview、雙端核准與一次性 Apply。P3-A Case B 作為 LINE 成功證據。Case A 的 VIEWPORT 2E 嚴格比較維持 FAIL，列入 P5 最終驗收，不沿用歷史例外。實機寫入及持久性狀態以驗收紀錄為準。 [P3-A 驗收](ACCEPTANCE.md#p3-a-line-寫入驗收) · [P3-B 驗收](ACCEPTANCE.md#p3-b-折線與圓)
 
 ## P0-B Prompt 草案
 

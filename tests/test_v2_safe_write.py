@@ -26,6 +26,8 @@ TICKET_FIELDS = {"preview_id", "drawing_id", "document_token", "revision",
 
 
 class SafeWrite(unittest.TestCase):
+    creation = INPUT
+
     def setUp(self):
         self.runtime = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.approvals = self.runtime / "approvals"
@@ -76,7 +78,7 @@ class SafeWrite(unittest.TestCase):
         if method == "v2.capabilities":
             data = {"protocol": 2, "max_frame_bytes": 4096, "methods": self.capabilities}
         elif method == "v2.preview_operation":
-            self.assertEqual(request["params"], INPUT)
+            self.assertEqual(request["params"], self.creation)
             data = {"error": self.preview_error} if self.preview_error else self.preview_data()
         elif method == "v2.apply_operation":
             self.assertEqual(request["params"], APPLY)
@@ -145,6 +147,54 @@ class SafeWrite(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.refused("INVALID_GEOMETRY", "preview_operation", INPUT | {"arguments": LINE | fields})
         self.assertEqual(self.calls, [])
+
+    def test_creation_geometry_boundaries(self):
+        circle = {"center_wcs": [0, 0, 0], "layer": "測試", "radius": 1e9}
+        poly = {"layer": "0", "closed": False, "vertices_wcs": [[0, 0, 0], [1e-8, 0, 0]]}
+        normalize = server.normalized_geometry
+        for radius in (1e-8, 1e9):
+            self.assertEqual(normalize("create_circle", circle | {"radius": radius})["radius"], radius)
+        self.assertEqual(normalize("create_lwpolyline", poly), poly)
+        for radius in (True, 0, -1, 1e-9, 1e9+1, float("nan"), float("inf")):
+            with self.assertRaises(server.Refused):
+                normalize("create_circle", circle | {"radius": radius})
+        for center in ([1, 0, 0], [0, -1, 0], [0, 0, 1], [True, 0, 0]):
+            with self.assertRaises(server.Refused):
+                normalize("create_circle", circle | {"center_wcs": center})
+        for change in ({"closed": 1}, {"closed": True}, {"bulge": 1},
+                       {"vertices_wcs": [[x, 0, 0] for x in range(25)]},
+                       {"vertices_wcs": [[0, 0, 0], [1, 1, 1]]},
+                       {"vertices_wcs": [[0, 0, 0], [1e-9, 0, 0]]},
+                       {"closed": True, "vertices_wcs": [[0, 0, 0], [1, 1, 0], [1e-9, 0, 0]]}):
+            with self.assertRaises(server.Refused):
+                normalize("create_lwpolyline", poly | change)
+        self.refused("INVALID_ARGUMENT", "preview_operation", INPUT | {"operation": "create_circle"})
+        self.assertFalse(self.calls)
+
+    def check_creation(self, op, kind, args, altered):
+        self.creation = INPUT | {"operation": op, "arguments": args}
+        data = self.preview_data() | {"operation": op, "arguments": args, "after": {"type": kind, **args}}
+        with patch.object(self, "preview_data", return_value=data | {"after": data["after"] | altered}):
+            self.refused("BAD_NATIVE_RESPONSE", "preview_operation", self.creation)
+        with patch.object(self, "preview_data", return_value=data):
+            preview = self.execute("preview_operation", self.creation, write=False)
+        self.ticket(preview, {"arguments": args | altered})
+        self.refused("APPROVAL_MISMATCH", "apply_operation", APPLY)
+        self.assert_no_apply()
+        self.ticket(preview)
+        self.result_changes = {"operation": op, "type": kind, "layer": args["layer"]}
+        self.assertEqual(self.apply()["type"], kind)
+        self.refused("APPROVAL_CONSUMED", "apply_operation", APPLY)
+        self.assertEqual(sum(r["method"] == "v2.apply_operation" for r in self.calls), 1)
+
+    def test_circle_approval_and_apply(self):
+        self.check_creation("create_circle", "CIRCLE", {"layer": "圓", "center_wcs": [1, 2, 0],
+                                                       "radius": 2.5}, {"radius": 3})
+
+    def test_polyline_approval_and_apply(self):
+        self.check_creation("create_lwpolyline", "LWPOLYLINE",
+                            {"layer": "0", "closed": True, "vertices_wcs": [[i, i%2, 0] for i in range(24)]},
+                            {"closed": False})
 
     def test_apply_requires_operator_approval(self):
         self.preview()

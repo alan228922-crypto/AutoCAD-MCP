@@ -36,7 +36,7 @@ bool validDrawingId(id value);
 bool sameApprovedFile(const struct stat& a, const struct stat& b);
 NSString* readRegistry(NSString* runtime, NSDictionary** entries, NSString** generation);
 NSString* verifyApproved(NSString* runtime, NSString* drawingId, ApprovedDrawing& result);
-bool validLineArguments(NSDictionary* fields);
+bool previewFits(NSString* identifier, NSDictionary* data);
 NSString* checkNativeWriteCycle(NSString* runtime, NSString* drawingId);
 NSString* checkWriteApproval(NSString* runtime, NSDictionary* preview, NSString* requestId, bool claim);
 

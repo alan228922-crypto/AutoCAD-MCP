@@ -1002,7 +1002,7 @@ NSDictionary* drawLine(NSString* identifier, NSDictionary* fields) {
              @"saved":@NO, @"source":@"autocad_objectarx"};
 }
 
-struct LineState {
+struct CreationState {
     AcDbObjectId model;
     AcDbObjectId layer;
     NSString* owner = nil;
@@ -1011,7 +1011,7 @@ struct LineState {
     NSUInteger count = 0;
 };
 
-struct LinePreview {
+struct CreationPreview {
     NSDictionary* data;
     ApprovedDrawing copy;
     NSString* layerHandle;
@@ -1019,7 +1019,7 @@ struct LinePreview {
     Clock::time_point deadline;
 };
 
-std::map<std::string, LinePreview> linePreviews;
+std::map<std::string, CreationPreview> creationPreviews;
 
 uint64_t unixNow() {
     return static_cast<uint64_t>(NSDate.date.timeIntervalSince1970);
@@ -1040,7 +1040,7 @@ bool modelCount(AcDbBlockTableRecord* model, NSUInteger& count, const Clock::tim
     return true;
 }
 
-NSString* inspectLineState(AcDbDatabase* db, NSDictionary* args, LineState& state, Clock::time_point deadline) {
+NSString* inspectCreationState(AcDbDatabase* db, NSDictionary* args, CreationState& state, Clock::time_point deadline) {
     if (db->insunits() != 4) return @"UNSAFE_DRAWING_STATE";
     resbuf dbmod{}, tab{};
     if (acedGetVar(L"DBMOD", &dbmod) != RTNORM || dbmod.restype != RTSHORT || (dbmod.resval.rint & ~24) != 0)
@@ -1088,19 +1088,26 @@ NSString* inspectLineState(AcDbDatabase* db, NSDictionary* args, LineState& stat
     return nil;
 }
 
-bool staleLine(const LinePreview& preview) {
+bool staleCreation(const CreationPreview& preview) {
     return Clock::now() >= preview.deadline || unixNow() >= [preview.data[@"expires_at_unix"] unsignedLongLongValue];
 }
 
-void pruneLinePreviews() {
-    for (auto it = linePreviews.begin(); it != linePreviews.end();) {
-        if (staleLine(it->second)) it = linePreviews.erase(it);
+void pruneCreationPreviews() {
+    for (auto it = creationPreviews.begin(); it != creationPreviews.end();) {
+        if (staleCreation(it->second)) it = creationPreviews.erase(it);
         else ++it;
     }
 }
 
+NSString* creationType(NSString* operation) {
+    if ([operation isEqual:@"create_line"]) return @"LINE";
+    if ([operation isEqual:@"create_circle"]) return @"CIRCLE";
+    if ([operation isEqual:@"create_lwpolyline"]) return @"LWPOLYLINE";
+    return nil;
+}
+
 NSDictionary* previewOperation(NSString* identifier, NSDictionary* fields) {
-    return withLiveDrawing(identifier, fields, [](NSString*, NSDictionary* input, AcDbDatabase* db,
+    return withLiveDrawing(identifier, fields, [](NSString* identifier, NSDictionary* input, AcDbDatabase* db,
                                                    const LiveScope& scope, uint64_t, Clock::time_point started)
         -> NSDictionary* {
         if (NSString* error = checkNativeWriteCycle(runtimePath(), scope.drawingId)) return @{@"error": error};
@@ -1109,40 +1116,45 @@ NSDictionary* previewOperation(NSString* identifier, NSDictionary* fields) {
         if (!copy.writesAllowed) return @{@"error": @"WRITE_DISABLED"};
         if (![copy.generation isEqual:scope.registryGeneration] || !liveDrawing.observedOpen(db, copy))
             return @{@"error": @"PREVIEW_STALE"};
-        LineState state;
-        if (NSString* error = inspectLineState(db, input[@"arguments"], state, started + std::chrono::milliseconds(250)))
+        CreationState state;
+        if (NSString* error = inspectCreationState(db, input[@"arguments"], state, started + std::chrono::milliseconds(250)))
             return @{@"error": error};
 
-        pruneLinePreviews();
-        if (linePreviews.size() >= 32) return @{@"error": @"PREVIEW_LIMIT_EXCEEDED"};
+        pruneCreationPreviews();
+        if (creationPreviews.size() >= 32) return @{@"error": @"PREVIEW_LIMIT_EXCEEDED"};
         NSString* previewId = newLiveToken();
-        const auto start = linePoint(input[@"arguments"][@"start_wcs"]);
-        const auto end = linePoint(input[@"arguments"][@"end_wcs"]);
-        NSDictionary* args = @{@"layer":state.layerName, @"start_wcs":point(start), @"end_wcs":point(end)};
-        NSDictionary* geometry = @{@"type":@"LINE", @"layer":state.layerName, @"start_wcs":args[@"start_wcs"],
-                                    @"end_wcs":args[@"end_wcs"], @"length":@(start.distanceTo(end))};
+        NSString* operation = input[@"operation"];
+        NSString* type = creationType(operation);
+        if (!type) return @{@"error":@"INVALID_ARGUMENT"};
+        NSMutableDictionary* args = [input[@"arguments"] mutableCopy];
+        args[@"layer"] = state.layerName;
+        NSMutableDictionary* geometry = [args mutableCopy];
+        geometry[@"type"] = type;
+        if ([type isEqual:@"LINE"])
+            geometry[@"length"] = @(linePoint(args[@"start_wcs"]).distanceTo(linePoint(args[@"end_wcs"])));
         NSDictionary* data = @{@"source":@"autocad_objectarx", @"drawing_id":scope.drawingId,
             @"document_token":scope.document, @"revision":@(scope.revision), @"dwg_sha256":copy.sha256,
             @"registry_generation":copy.generation, @"model_owner_handle":state.owner, @"preview_id":previewId,
-            @"expires_at_unix":@(unixNow()+300), @"operation":@"create_line", @"arguments":args,
+            @"expires_at_unix":@(unixNow()+300), @"operation":operation, @"arguments":args,
             @"before":NSNull.null, @"after":geometry, @"required_write_permission":@YES, @"valid":@YES};
-        if (!linePreviews.emplace(previewId.UTF8String, LinePreview{data, copy, state.layerHandle, state.count,
+        if (!previewFits(identifier, data)) return @{@"error":@"RESPONSE_TOO_LARGE"};
+        if (!creationPreviews.emplace(previewId.UTF8String, CreationPreview{data, copy, state.layerHandle, state.count,
                                                                    Clock::now()+std::chrono::minutes(5)}).second)
             return @{@"error": @"PREVIEW_LIMIT_EXCEEDED"};
         return data;
     });
 }
 
-NSDictionary* verifyLineState(NSString* identifier, const LinePreview& pending, LineState& state) {
+NSDictionary* verifyCreationState(NSString* identifier, const CreationPreview& pending, CreationState& state) {
     auto* preview = pending.data;
     NSDictionary* scoped = @{@"drawing_id":preview[@"drawing_id"], @"document_token":preview[@"document_token"]};
     return withLiveDrawing(identifier, scoped, [&](NSString*, NSDictionary*, AcDbDatabase* db, const LiveScope& scope,
                                                     uint64_t, Clock::time_point started) -> NSDictionary* {
-        if (staleLine(pending) || scope.revision != [preview[@"revision"] unsignedLongLongValue] ||
+        if (staleCreation(pending) || scope.revision != [preview[@"revision"] unsignedLongLongValue] ||
             ![scope.registryGeneration isEqual:pending.copy.generation] ||
             !liveDrawing.observedOpen(db, pending.copy))
             return @{@"error": @"PREVIEW_STALE"};
-        if (NSString* error = inspectLineState(db, preview[@"arguments"], state, started + std::chrono::milliseconds(250)))
+        if (NSString* error = inspectCreationState(db, preview[@"arguments"], state, started + std::chrono::milliseconds(250)))
             return @{@"error": error};
         if (![state.owner isEqual:preview[@"model_owner_handle"]] || ![state.layerHandle isEqual:pending.layerHandle] ||
             ![state.layerName isEqual:preview[@"arguments"][@"layer"]] || state.count != pending.count)
@@ -1151,16 +1163,80 @@ NSDictionary* verifyLineState(NSString* identifier, const LinePreview& pending, 
     });
 }
 
-NSString* appendApprovedLine(AcDbDatabase* db, AcDbTransactionManager* tm, const LineState& state, NSDictionary* args,
-                            NSMutableDictionary* trace, NSString** handle) {
+template<class T>
+bool initializePlanar(T* entity, AcDbDatabase* db) {
+    entity->setDatabaseDefaults(db);
+    return entity->setNormal(AcGeVector3d::kZAxis) == Acad::eOk && entity->setThickness(0) == Acad::eOk;
+}
+
+std::unique_ptr<AcDbEntity> makeCreation(AcDbDatabase* db, NSString* type, NSDictionary* args) {
+    if ([type isEqual:@"LINE"]) {
+        auto line = std::make_unique<AcDbLine>(linePoint(args[@"start_wcs"]), linePoint(args[@"end_wcs"]));
+        if (!initializePlanar(line.get(), db)) return nullptr;
+        return line;
+    }
+    if ([type isEqual:@"CIRCLE"]) {
+        auto circle = std::make_unique<AcDbCircle>();
+        if (!initializePlanar(circle.get(), db) ||
+            circle->setCenter(linePoint(args[@"center_wcs"])) != Acad::eOk ||
+            circle->setRadius([args[@"radius"] doubleValue]) != Acad::eOk) return nullptr;
+        return circle;
+    }
+    if (![type isEqual:@"LWPOLYLINE"]) return nullptr;
+    auto poly = std::make_unique<AcDbPolyline>();
+    if (!initializePlanar(poly.get(), db)) return nullptr;
+    poly->setElevation(0);
+    // +Z with zero elevation makes OCS XY identical to the approved WCS XY.
+    for (NSArray* vertex in args[@"vertices_wcs"]) {
+        const auto p = linePoint(vertex);
+        if (poly->addVertexAt(poly->numVerts(), AcGePoint2d(p.x, p.y), 0) != Acad::eOk) return nullptr;
+    }
+    if (poly->setConstantWidth(0) != Acad::eOk) return nullptr;
+    poly->setClosed([args[@"closed"] boolValue]);
+    return poly;
+}
+
+bool matchesCreation(AcDbEntity* entity, NSString* type, NSDictionary* args) {
+    auto same = [](const AcGePoint3d& a, const AcGePoint3d& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    };
+    auto planar = [](auto* e) {
+        const auto n = e->normal();
+        return n.x == 0 && n.y == 0 && n.z == 1 && e->thickness() == 0;
+    };
+    if ([type isEqual:@"LINE"] && entity->isA() == AcDbLine::desc()) {
+        auto* line = AcDbLine::cast(entity);
+        const auto start = linePoint(args[@"start_wcs"]), end = linePoint(args[@"end_wcs"]);
+        return planar(line) && same(line->startPoint(), start) && same(line->endPoint(), end) &&
+               line->startPoint().distanceTo(line->endPoint()) == start.distanceTo(end);
+    }
+    if ([type isEqual:@"CIRCLE"] && entity->isA() == AcDbCircle::desc()) {
+        auto* circle = AcDbCircle::cast(entity);
+        return planar(circle) && same(circle->center(), linePoint(args[@"center_wcs"])) &&
+               circle->radius() == [args[@"radius"] doubleValue];
+    }
+    if (![type isEqual:@"LWPOLYLINE"] || entity->isA() != AcDbPolyline::desc()) return false;
+    auto* poly = AcDbPolyline::cast(entity);
+    NSArray* vertices = args[@"vertices_wcs"];
+    double width = 0;
+    if (!planar(poly) || poly->elevation() != 0 || poly->isClosed() != [args[@"closed"] boolValue] ||
+        poly->numVerts() != vertices.count || poly->getConstantWidth(width) != Acad::eOk || width != 0) return false;
+    for (unsigned int i = 0; i < poly->numVerts(); ++i) {
+        AcGePoint3d p;
+        double bulge = 0;
+        if (poly->getPointAt(i, p) != Acad::eOk || !same(p, linePoint(vertices[i])) ||
+            (poly->hasBulges() && (poly->getBulgeAt(i, bulge) != Acad::eOk || bulge != 0))) return false;
+    }
+    return true;
+}
+
+NSString* appendApprovedEntity(AcDbDatabase* db, AcDbTransactionManager* tm, const CreationState& state,
+                               NSDictionary* preview, NSMutableDictionary* trace, NSString** handle) {
     AcDbBlockTableRecord* model = nullptr;
     if (tm->getObject(model, state.model, AcDb::kForWrite) != Acad::eOk || !model) return @"TRANSACTION_FAILED";
-    const auto start = linePoint(args[@"start_wcs"]);
-    const auto end = linePoint(args[@"end_wcs"]);
-    auto candidate = std::make_unique<AcDbLine>(start, end);
-    candidate->setDatabaseDefaults(db);
-    if (candidate->setNormal(AcGeVector3d::kZAxis) != Acad::eOk || candidate->setThickness(0) != Acad::eOk)
-        return @"TRANSACTION_FAILED";
+    NSString* type = creationType(preview[@"operation"]);
+    auto candidate = makeCreation(db, type, preview[@"arguments"]);
+    if (!candidate) return @"TRANSACTION_FAILED";
     AcDbObjectId id;
     if (model->appendAcDbEntity(id, candidate.get()) != Acad::eOk) {
         const auto allocatedId = candidate->objectId();
@@ -1172,21 +1248,20 @@ NSString* appendApprovedLine(AcDbDatabase* db, AcDbTransactionManager* tm, const
         }
         return @"WRITE_RESULT_UNCONFIRMED";
     }
-    auto* line = candidate.release();
-    const auto registered = tm->addNewlyCreatedDBRObject(line);
+    auto* entity = candidate.release();
+    const auto registered = tm->addNewlyCreatedDBRObject(entity);
     trace[@"registration_status"] = @(static_cast<int>(registered));
     if (registered != Acad::eOk) {
-        trace[@"unregistered_erase_status"] = @(static_cast<int>(line->erase()));
-        trace[@"unregistered_close_status"] = @(static_cast<int>(line->close()));
+        trace[@"unregistered_erase_status"] = @(static_cast<int>(entity->erase()));
+        trace[@"unregistered_close_status"] = @(static_cast<int>(entity->close()));
         return @"WRITE_RESULT_UNCONFIRMED";
     }
-    if (line->setLayer(state.layer) != Acad::eOk) return @"TRANSACTION_FAILED";
+    if (entity->setLayer(state.layer) != Acad::eOk) return @"TRANSACTION_FAILED";
     NSString* readHandle = handleFor(id).uppercaseString;
     NSUInteger count = 0;
     if (!id.isValid() || id.isErased() || id.database() != db || !validHandle(readHandle) ||
-        line->objectId() != id || line->ownerId() != state.model || line->layerId() != state.layer ||
-        line->startPoint() != start || line->endPoint() != end || line->normal() != AcGeVector3d::kZAxis ||
-        line->thickness() != 0 || line->startPoint().distanceTo(line->endPoint()) != start.distanceTo(end) ||
+        entity->objectId() != id || entity->ownerId() != state.model || entity->layerId() != state.layer ||
+        !matchesCreation(entity, type, preview[@"arguments"]) ||
         !modelCount(model, count, Clock::now()+std::chrono::milliseconds(250)) || count != state.count+1)
         return @"TRANSACTION_FAILED";
     trace[@"count_after"] = @(count);
@@ -1196,17 +1271,17 @@ NSString* appendApprovedLine(AcDbDatabase* db, AcDbTransactionManager* tm, const
 
 NSDictionary* applyOperation(NSString* identifier, NSDictionary* fields) {
     if (!NSThread.isMainThread) return @{@"error": @"MAIN_THREAD_REQUIRED"};
-    pruneLinePreviews();
+    pruneCreationPreviews();
     NSString* previewId = fields[@"preview_id"];
-    auto found = linePreviews.find(previewId.UTF8String);
-    if (found == linePreviews.end() || ![found->second.data[@"drawing_id"] isEqual:fields[@"drawing_id"]])
+    auto found = creationPreviews.find(previewId.UTF8String);
+    if (found == creationPreviews.end() || ![found->second.data[@"drawing_id"] isEqual:fields[@"drawing_id"]])
         return @{@"error": @"PREVIEW_STALE"};
-    const LinePreview pending = found->second;
+    const CreationPreview pending = found->second;
     NSDictionary* preview = pending.data;
     if (NSString* error = checkWriteApproval(runtimePath(), preview, identifier, false)) return @{@"error": error};
 
-    LineState initial;
-    if (NSString* error = verifyLineState(identifier, pending, initial)[@"error"]) return @{@"error": error};
+    CreationState initial;
+    if (NSString* error = verifyCreationState(identifier, pending, initial)[@"error"]) return @{@"error": error};
     auto* manager = acDocManager;
     auto* document = manager->curDocument();
     auto* db = document->database();
@@ -1218,7 +1293,9 @@ NSDictionary* applyOperation(NSString* identifier, NSDictionary* fields) {
         (originalLock != AcAp::kNone && originalLock != AcAp::kNotLocked))
         return @{@"error": @"UNSAFE_DRAWING_STATE"};
 
-    NSMutableDictionary* diagnostics = [@{@"event":@"v2.line_apply", @"id":identifier,
+    const bool isLine = [preview[@"operation"] isEqual:@"create_line"];
+    NSMutableDictionary* diagnostics = [@{@"event":(isLine ? @"v2.line_apply" : @"v2.create_apply"),
+        @"operation":preview[@"operation"], @"id":identifier,
         @"drawing_id":preview[@"drawing_id"], @"preview_id":previewId, @"dwg_sha256":pending.copy.sha256,
         @"document_token":preview[@"document_token"], @"revision":preview[@"revision"],
         @"model_owner_handle":initial.owner, @"layer_handle":initial.layerHandle, @"count_before":@(initial.count),
@@ -1240,9 +1317,9 @@ NSDictionary* applyOperation(NSString* identifier, NSDictionary* fields) {
     bool started = false;
     bool committed = false;
     bool claimed = false;
-    LineState fresh;
+    CreationState fresh;
     @try {
-        error = verifyLineState(identifier, pending, fresh)[@"error"];
+        error = verifyCreationState(identifier, pending, fresh)[@"error"];
         if (!error && (document->isReadOnly() || document->database() != db ||
             (document->myLockMode() & AcAp::kWrite) == 0 || fresh.model != initial.model || fresh.layer != initial.layer ||
             tm->numActiveTransactions() || tm->numOpenedObjects()))
@@ -1250,14 +1327,14 @@ NSDictionary* applyOperation(NSString* identifier, NSDictionary* fields) {
         if (!error) error = checkWriteApproval(runtimePath(), preview, identifier, true);
         if (!error) {
             claimed = true;
-            linePreviews.erase(found);
-            if (!recordDiagnostic(@{@"event":@"v2.line_attempt", @"id":identifier, @"drawing_id":preview[@"drawing_id"],
+            creationPreviews.erase(found);
+            if (!recordDiagnostic(@{@"event":(isLine ? @"v2.line_attempt" : @"v2.create_attempt"), @"operation":preview[@"operation"], @"id":identifier, @"drawing_id":preview[@"drawing_id"],
                                     @"preview_id":previewId, @"timestamp":@(NSDate.date.timeIntervalSince1970)}, true))
                 error = @"WRITE_RESULT_UNCONFIRMED";
         }
         if (!error) {
             started = tm->startTransaction() != nullptr;
-            error = started ? appendApprovedLine(db, tm, fresh, preview[@"arguments"], diagnostics, &handle)
+            error = started ? appendApprovedEntity(db, tm, fresh, preview, diagnostics, &handle)
                             : @"TRANSACTION_FAILED";
         }
         if (!error) {
@@ -1290,7 +1367,7 @@ NSDictionary* applyOperation(NSString* identifier, NSDictionary* fields) {
     if (error) return @{@"error": error};
     return @{@"source":@"autocad_objectarx", @"drawing_id":preview[@"drawing_id"],
              @"document_token":preview[@"document_token"], @"revision":@(liveDrawing.revision()),
-             @"operation":@"create_line", @"handle":handle, @"type":@"LINE",
+             @"operation":preview[@"operation"], @"handle":handle, @"type":creationType(preview[@"operation"]),
              @"layer":preview[@"arguments"][@"layer"], @"saved":@NO};
 }
 
@@ -1485,7 +1562,7 @@ AcRx::AppRetCode acrxEntryPoint(AcRx::AppMsgCode message, void* application) {
         }
         listener.stop();
         liveCursor.reset();
-        linePreviews.clear();
+        creationPreviews.clear();
         if (observedEditor) observedEditor->removeReactor(&saveObserver);
         observedEditor = nullptr;
     }

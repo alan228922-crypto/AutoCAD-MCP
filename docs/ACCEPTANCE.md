@@ -106,3 +106,18 @@ P2-B 待實機比對五種幾何、長折線、Paper／巢狀／擦除 Handle、
 - Case A 補做一次配對對照。同一 AutoCAD 工作階段與視窗先後只讀開啟 legacy-pristine、Approved_Line，保持 ISO A1 布局，未切換頁籤或縮放，以「另存為 AutoCAD 2018 DXF」輸出 Case_A_Pair_Control 和 Case_A_Pair_Reopened。嚴格比較仍失敗，僅 2E 的 10/12（602.710490354 → 730.055993358）、40（602.919308794 → 583.043085789）、41/45（470.417274652 → 454.909198331）有差異。兩份 DWG 雜湊均未變。各自與前次 DXFOUT 比較時數值亦不同，匯出條件不能完全解釋組間差異。
 - **Case B PASS**。獨立副本 `p3-line-a` 與來源 SHA-256 同為 `8b1bfece54a61fef94d125599d0b037f5d59bbf5418e4472305378277d829a9f`。唯讀預檢短暫逾時後恢復前景，重驗文件、登錄世代、Revision 0 及已核准幾何。單次 Apply `1b6251a702714bb2aadf0b2a46fb0430`，鎖定、提交、解鎖均為 0，交易及開啟物件歸零。Model 150 → 151，Owner 17、Layer READBACK_EN 新增 LINE `11E`，WCS (12,185,0) → (42,197,0)，長 32.310989 mm。
 - 人工 QSAVE 的 beginSave、saveComplete 均符合目標，無 abortSave。保存後 SHA-256 為 `86f26f8fa7e89c52b50a35e0590e73a305484addf2d68c7af199e3c86e153b1a`。關閉並以新 SHA 唯讀登錄，重開核對原 150 筆摘要及 get_entity 11E。獨立另存 Case_B_Reopened.dxf（SHA-256 `5863d8f2a099a789f8ef9b705fa34c6542fb0b632d099a88c61e02a0bdcca641`）對 P1B_Enumeration_Reference.dxf 嚴格核對原 Handle、Owner、圖元指紋、新線、圖層、區塊定義與紙空間通過。另存 DXF 產生的 target_matches=false 事件與 DWG 保存分開。兩案票據及遮斷標記保留，登錄恢復唯讀，AutoCAD 退出，Socket 關閉。完整回歸 81/81 通過。
+
+## P3-B 折線與圓
+
+2026-12-28，`P3_B_PASS`。離線回歸 85/85，含開閉折線、24 點上限、短段、重複封口、平面、圓半徑及外框界限、票據綁定與防重放。x86_64 Release `build/p3-b/products/Release/WriteMVPBridge.bundle` 通過簽章核對，執行檔 SHA-256 為 `d3fe719a529457e8cd089a72c806dd2db542cd243daf6573fa06be011143c8a4`。
+
+兩份獨立 0600 副本均來自 P1-B 的 P1B_Enumeration_Test.dwg，與 P3-A Case B 寫入前基準相同。由 Python MCP 經私人 Socket 與 AutoCAD 2027 ObjectARX 執行。各自取得核准後，在同一文件世代、Revision、登錄與幾何下重驗 Preview，獨立票據各派送一次 Apply。Model Owner 17，圖層 READBACK_EN，單位 mm。
+
+| Drawing ID | WCS XY（Z=0） | Request ID | Handle |
+|---|---|---|---|
+| p3-poly | 閉合折線 (10,180) → (50,180) → (50,200) → (10,200)，寬度、bulge、高程為 0 | `963a0d81762b4a1e9a456a705a23d9bb` | 11E |
+| p3-circle | 圓心 (80,190)，半徑 10 | `a539a299e7a94e4c9ed93d4f19bce4af` | 11E |
+
+- 兩案鎖定、提交與解鎖成功，交易與開啟物件歸零。人工 QSAVE 後，折線記錄一組、圓記錄三組符合目標的 beginSave → saveComplete，無 abortSave。圓最後一組發生在關閉時，前兩次保存的雜湊分別與當時的後續備份相符。以最後保存的 SHA 重新登錄為唯讀。圓的重開檢查中斷後改用新工作階段完成，無重送。
+- 兩案均由 150 增至 151，重開後原生 get_entity 與保存前讀回一致。Handle 僅在各自圖紙內識別。另存 AutoCAD 2018 DXF 與 P1B_Enumeration_Reference.dxf 嚴格比較，各保留 159 筆既有圖層及圖元記錄，Handle、Owner、指紋、區塊定義、紙空間一致，僅新增指定圖元。未豁免 VIEWPORT。
+- 私人證據在 `runtime/p3b_acceptance/{poly,circle}/`。保留一次性及週期標記，登錄恢復唯讀，Socket 關閉。P3-A Case A 的 2E 差異仍為 FAIL，交 P5。
