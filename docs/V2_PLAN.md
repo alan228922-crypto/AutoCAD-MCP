@@ -87,3 +87,21 @@ P1-A 已接通能力探測、原生 Model BTR 列舉與 Python 路由、雙向 4
 ## P4 編輯進度
 
 `P4_PASS`。依 Handle 平移與換層已通過兩份獨立 DWG 的交易、人工保存、重開及嚴格 DXF 核對。見 [P4 圖元編輯](ACCEPTANCE.md#p4-圖元編輯)。P3-A Case A 的 VIEWPORT 2E 仍留待 P5。
+
+## P5 發布準備
+
+交接基線 `fff06f6f5331`。P5-A 與 P5-B 共用 [整合證據](ACCEPTANCE.md#p5-整合驗收)。P0 至 P4 的部署位置、數量與待辦是各期紀錄，以本節及現行操作指南為準。
+
+**P5 判定為 v2.0 Experimental**。非空圖五筆連續修改均通過嚴格比較，已達一輪全序列門檻。P5-A 同時涵蓋 v1 回歸。固定圖 2E 的中心與紙面尺寸差異未經獨立出圖審核，該項仍為 FAIL。保守保留預發布狀態，不將非空圖結果延伸至固定圖。正式版待此項對帳完成後再判定。
+
+本機 main 與 origin/main 追蹤點為 `37108dc9cf45`。候選來源為 `feat/v2-safe-2d` 的 P5 結案提交，建議預發布 Tag 為 `v2.0.0-experimental.1`。正式 Tag `v2.0.0` 暫緩。尚未合併或發布。
+
+### Release Notes 草案
+
+Intel Mac 版 AutoCAD 2027 新增原生 Model Space 分頁、五類 Handle 詳情、圖層與核准副本選擇。受控新增 LINE、LWPOLYLINE、CIRCLE，支援四類 2D 圖元平移及換層。預設唯讀，寫入需獨立預覽、短效核准、人工保存與重開核對。已知限制包括 v1 紙空間 2E 比較失敗及間歇性唯讀通訊異常。使用者須自備合法 SDK、AutoCAD 及私人資料。
+
+### 公開發布清單
+
+1. 取得一次明列目標分支、最終 Commit、Tag、Push 及 GitHub Release 類型的操作者核准。之前不改 main、不打 Tag、不推送。
+2. 發布前核對遠端 main、分支差異及歷史物件，確認授權與上游聲明。排除 DWG、DXF、Bundle、SDK、私人設定、票據、憑證、日誌與 runtime。僅發原始碼，保留本機建置說明。
+3. 若 main 仍為祖先，以 fast-forward 合併核准的 Commit，建立註解 Tag 並驗證指向。若遠端已分歧，先重新審查差異。僅推送核准分支與該 Tag，核對 GitHub 來源封裝後依上述說明發布。

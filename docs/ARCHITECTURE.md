@@ -9,10 +9,10 @@ flowchart LR
 
 - `src/mcp/server.py` 定義 MCP 工具 Schema、固定 DXF 快照、核准檔驗證和消耗標記。快照及幾何驗證重用同目錄的 `readonly_dxf`。
 - `src/mcp/socket_client.py` 提供正式入口和寫入前核對。`socket_transport.py` 處理 Socket 連線、Request ID 配對及原生讀取回應驗證。
-- `src/objectarx` 保留 Xcode 專案、Autodesk SDK 設定與原生 Bridge。它在 AutoCAD 主執行緒核對實際 MDI 文件路徑，鎖定文件，在交易內新增 LINE，再記錄提交與解鎖狀態。
+- `src/objectarx` 保留 Xcode 專案、Autodesk SDK 設定與原生 Bridge。它在 AutoCAD 主執行緒核對實際 MDI 文件路徑，鎖定文件，在交易內建立或編輯一個圖元，再記錄提交與解鎖狀態。
 - `get_drawing_info` 支援原生即時或明示的固定 DXF 快照。`list_entities` 在 v1 Bundle 上支援固定快照的 LINE、INSERT 與 VIEWPORT。P1-A 的 v2 Bundle 加入原生 Model Space 摘要。`draw_line` 要求啟動時明確啟用寫入並持有有效的單次核准。
 
-正式部署固定目標是 `/Users/user/Documents/AutoCAD_MCP/runtime/Approved_Line.dwg`。Python 與原生端均驗證完整路徑。寫入前核對私人 runtime（0700）、獨立 DWG 和核准檔（0600）、SHA-256、期限、操作與幾何。Python 在派送前建立排他的消耗標記，原生端另建立排他的執行標記。
+v2 以 drawing_id 解析私人登錄表，副本限於 `runtime/drawings/<id>.dwg`。預覽與 Apply 綁定同一 MCP 行程、文件世代、登錄世代、Revision、SHA 及精確操作。保存後先重新登錄唯讀，再以新的文件身份核對原 Handle。v1 相容固定目標是 `/Users/user/Documents/AutoCAD_MCP/runtime/Approved_Line.dwg`。Python 與原生端均驗證完整路徑。寫入前核對私人 runtime（0700）、獨立 DWG 和核准檔（0600）、SHA-256、期限、操作與幾何。Python 在派送前建立排他的消耗標記，原生端另建立排他的執行標記。
 
 Socket 位於 `/private/tmp/autocad-mcp-<uid>/native.sock`，父目錄 0700、端點 0600，僅接受同 UID。每個請求與回應限 4 KiB。正常退出移除原生端建立的 Socket。原生方法採白名單，Python 提供的快照列舉不經原生端。
 
@@ -104,3 +104,7 @@ v2 提供 `preview_operation(drawing_id,operation,arguments)` 與 `apply_operati
 | 已確認無修改的交易失敗／寫入結局未能核對 | `TRANSACTION_FAILED`／`WRITE_RESULT_UNCONFIRMED` |
 
 有效 Request ID 的原生失敗需保留該 ID。無法判斷是否已越過修改點時，一律回 `WRITE_RESULT_UNCONFIRMED`。Bridge 綁定文件身份、生成 revision 與執行核准的責任，Python 負責 MCP 參數、傳輸和核准前置。檔案檢查失敗與既有 v1 原生回應依各自協定表示。
+
+### P5 部署與對帳
+
+正式入口只允許設定範本中的七項工具，`preview_operation` 不改圖。寫入行程與唯讀服務隔離，新的 Preview 必須與操作者檢閱的文件、版本、參數、前後狀態及 SHA 相符。每個週期只派送一次。依 Request ID 連結 attempt、apply、鎖與資源計數。保存事件依相同 drawing_id、target_matches、單筆待結案修改與時間順序核對，並以保存後 SHA、重開與 DXF 作為獨立證據。保存事件本身沒有逐筆 Request ID，遇到歸屬不明時維持封鎖。只有完整結案且 Bridge、MCP 已停止才可歸檔該週期 pending，永久消耗記錄不刪除。

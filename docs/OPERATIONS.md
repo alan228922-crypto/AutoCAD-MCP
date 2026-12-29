@@ -32,14 +32,14 @@ python3.13 -m venv .venv
 
 ## 啟動與讀取
 
-1. 在 AutoCAD 開啟 `runtime/Approved_Line.dwg`，確認完整路徑。
-2. 透過 APPLOAD 載入 `build/WriteMVPBridge.bundle`。如有安全提示，以正常授權流程決定是否單次載入，然後關閉 APPLOAD 對話框。
-3. 在隔離 VS Code 工作區將 [設定範本](../config/codex-mcp.toml) 加入本工作區的 `.codex/config.toml`，由 Codex Extension 載入。範本預設只暴露兩個唯讀工具。
-4. 呼叫 `get_drawing_info(source=live)`，核對 `path`、`live=true`、`native_source=autocad_objectarx`。快照查詢可指定 `source=snapshot`。
+1. 登錄獨立副本後，先在 AutoCAD 開啟暫用空白圖。
+2. 透過 APPLOAD 載入 `build/WriteMVPBridge.bundle`。如有安全提示，以正常授權流程決定是否單次載入，然後關閉 APPLOAD 對話框。再開啟已登錄的副本，核對完整路徑。
+3. 在隔離 VS Code 工作區將 [設定範本](../config/codex-mcp.toml) 加入本工作區的 `.codex/config.toml`，由 Codex Extension 載入。以 `codex mcp get autocad-mcp` 確認七項唯讀工具及 `--live`。重新載入工作區後，依序用 `list_approved_drawings`、`select_drawing` 核對 ID 與目前文件。
+4. 呼叫 `get_drawing_info(source=live, drawing_id=已登錄ID)`，核對 `path`、`live=true`、`native_source=autocad_objectarx`。快照查詢可指定 `source=snapshot`。
 
-## 一次性寫入與保存
+## v1 固定 LINE 相容流程
 
-1. 操作者先確認圖紙可寫、`INSUNITS=4`、Model Space 為空、完整路徑正確，並離線核對當前磁碟 SHA-256。使用已核准的獨立副本。
+1. 僅開啟 `runtime/Approved_Line.dwg`，保持保存時的 Layout。目標為 Model BTR，不必切換頁籤。操作者先確認圖紙可寫、`INSUNITS=4`、Model Space 為空、完整路徑正確，並離線核對當前磁碟 SHA-256。使用已核准的獨立副本。
 2. 操作者用專屬的一次性核准建立 `runtime/write-approval.json`（0600、私人 regular file、單一硬連結，排他建立）。下列為**欄位格式**，SHA 與到期時間由操作者依本次核准填寫。
 
    ```json
@@ -58,7 +58,7 @@ python3.13 -m venv .venv
    ```
 
 3. 只在本次隔離設定的 `args` 加入 `--enable-write`，在 `enabled_tools` 加入 `draw_line`。使用與核准完全相同的參數呼叫一次，保存 Request ID 與 Handle。既有的 `write-approval.consumed` 或 `write-approval.native-attempt` 表示該 runtime 有歷史寫入，保留標記和證據。
-4. 在 QSAVE 前執行一次 `get_drawing_info(source=live)`，檢查唯一 LINE 與 `runtime/qsave-diagnostics.jsonl` 的交易、解鎖結果。只有回應、資源及圖元狀態均確認後才在 AutoCAD 保存。若有錯誤或結果不明，停止寫入並保留現有證據。
+4. 在 QSAVE 前執行一次 `get_drawing_info(source=live, drawing_id=已登錄ID)`，檢查唯一 LINE 與 `runtime/qsave-diagnostics.jsonl` 的交易、解鎖結果。只有回應、資源及圖元狀態均確認後才在 AutoCAD 保存。若有錯誤或結果不明，停止寫入並保留現有證據。
 5. 需要驗證時，在 AutoCAD 重開 DWG，讀取相同 Handle，再將圖紙匯出為獨立 AutoCAD 2018 ASCII DXF。離線驗證命令為 `.venv/bin/python -I -B src/mcp/verify_line.py /absolute/path/to/export.dxf HANDLE`。此命令保留嚴格比較。
 
 ## 正常退出
@@ -81,6 +81,12 @@ python3.13 -m venv .venv
 
 由操作者比較獨立副本與可信來源的 SHA-256，再執行 `.venv/bin/python -I -B config/prepare_runtime.py --register-write <drawing_id> <sha256>`。掛載新登錄世代後，先載入 Bridge，再手動以可寫模式打開該副本。正式設定預設唯讀。隔離設定才可加入 `--enable-write` 和 `apply_operation`。同一 MCP 行程先呼叫 `preview_operation`，核對圖紙、圖層及操作。LINE 核對起終點與長度，LWPOLYLINE 核對有序頂點及 closed，CIRCLE 核對圓心與半徑。折線不重複首點。編輯前以同一 drawing_id 的 get_entity 核對 Handle、Owner、類型及來源圖層。平移核對 delta_wcs 和全部前後座標，換層核對目標圖層記錄與幾何不變。重開後應保留原 Handle 及 Model 數量。
 
-操作者以 0600 和排他建立的方式在 `runtime/approvals/<preview_id>.json` 寫入 `preview_id,drawing_id,document_token,revision,dwg_sha256,operation,arguments,expires_at_unix`，有效期上限為 Preview 的到期時間。票據中的圖層名採原生 Preview 回傳值。核准後呼叫一次 `apply_operation`。核對回傳 Handle、唯讀讀回與 `qsave-diagnostics.jsonl` 中同一 Request ID 的提交和解鎖，再由操作者執行 QSAVE。
+操作者以 0600 和排他建立的方式在 `runtime/approvals/<preview_id>.json` 寫入 `preview_id,drawing_id,document_token,revision,dwg_sha256,operation,arguments,expires_at_unix`，本次驗收的票據至多 120 秒，且不晚於 Preview 到期時間。票據中的圖層名採原生 Preview 回傳值。核准後呼叫一次 `apply_operation`。核對回傳 Handle、唯讀讀回與 `qsave-diagnostics.jsonl` 中同一 Request ID 的提交和解鎖，再由操作者執行 QSAVE。
 
 確認保存事件後關閉圖紙，以保存後 SHA 重新登錄為唯讀，再重開並比對 Handle 及獨立 DXF。若完成所有對帳且需對同一副本再寫，操作者應在 Bridge 與 MCP 停止後，先把該週期的 `.pending` 與 `.native-pending` 連同保存證據移入私人歸檔，保留核准票據和各 Preview 的 `.consumed`、`.native-attempt`，再以新基準重新授權。結果不明的週期繼續保留兩個遮斷標記。
+
+## 正式路徑驗證及回復
+
+在專案根目錄用 `codesign --verify --strict build/WriteMVPBridge.bundle`、`lipo -archs build/WriteMVPBridge.bundle/Contents/MacOS/WriteMVPBridge` 及 `shasum -a 256 build/WriteMVPBridge.bundle/Contents/MacOS/WriteMVPBridge` 核對當次本機產物。設定與 Bridge 不依賴歷史驗收目錄。先在受信任的專案工作區啟動 MCP，等 AutoCAD 完成開檔再查詢。若列舉失敗，捨棄未完成頁，確認同一文件仍閒置且無對話框，最多兩次唯讀重試。派送寫入後若不確定結果，保留證據並停用寫入，不重送、不自動保存。
+
+回復時停止隔離服務，保留登錄、票據及標記。確認沒有待對帳變更後正常退出 AutoCAD，確認 Socket 消失。從已驗證版本的來源重新建置、核對並替換正式 Bundle，搭配同版本 Python，使用唯讀設定重新驗證。不得以舊版程式繞過未結案週期。
